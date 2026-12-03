@@ -118,11 +118,12 @@ ok("the platform's internal fields come under their own names",
    all(r["__locale"] == "default" for r in rows))
 ok("max_rows stops early", len(con.responses(SURVEY, max_rows=1)) == 1)
 # pakete-2811-09: a moment with a zone is sent with it (the platform reads it so since 28.11.2026); without one it is UTC.
-from datetime import datetime as _datetime, timezone as _timezone, date as _date
-from zoneinfo import ZoneInfo as _ZoneInfo
+# A fixed offset, not zoneinfo's "Europe/Berlin": Windows has no zone database without the tzdata package, and the
+# package itself does not depend on it (see `_zone()`).
+from datetime import datetime as _datetime, timedelta as _timedelta, timezone as _timezone, date as _date
 from sondavi.client import _moment
 ok("since/changed_since: a datetime goes with its zone, one without a zone as UTC, a date as its day",
-   _moment(_datetime(2026, 11, 28, 1, 45, tzinfo=_ZoneInfo("Europe/Berlin"))) == "2026-11-28T01:45:00+01:00"
+   _moment(_datetime(2026, 11, 28, 1, 45, tzinfo=_timezone(_timedelta(hours=1), "CET"))) == "2026-11-28T01:45:00+01:00"
    and _moment(_datetime(2026, 11, 28, 0, 45)) == "2026-11-28T00:45:00+00:00"
    and _moment(_date(2026, 11, 28)) == "2026-11-28" and _moment("2026-11-28T00:45:00Z") == "2026-11-28T00:45:00Z")
 ok("changed_since is a parameter of responses()", len(con.responses(SURVEY, changed_since="2026-01-01T00:00:00Z")) == 3)

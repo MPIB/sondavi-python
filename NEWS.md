@@ -1,3 +1,8 @@
+# sondavi 0.12.1
+
+* The package's own tests pass on Windows again. One of them named the time zone "Europe/Berlin", which Windows
+  knows only with the `tzdata` package installed; it now uses a fixed offset. Nothing changed in the package itself.
+
 # sondavi 0.12.0
 
 ## Fetching what is new, and the fingerprint of the whole dataset
