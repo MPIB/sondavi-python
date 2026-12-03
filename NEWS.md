@@ -1,3 +1,78 @@
+# sondavi 0.12.0
+
+## Fetching what is new, and the fingerprint of the whole dataset
+
+Needs platform 0.140 or later for `changed_since` and the digest over every row; with an older one the fingerprint
+is the first page's, as before.
+
+* `responses(changed_since=)` gives the responses created **or changed** since a moment: a response begun before
+  your last run and finished after it comes along. `since` keeps asking when a response was created, as
+  documented. To fetch what is new since the last run, replace the rows you had by `response_id`; rows put together
+  with `+` keep what kind of question each answer is, so `unnest()` still tells a ranking from ticked options. A
+  response deleted since is not among the fresh rows (`deleted()`, below, names it). After a fetch of the changes
+  only, `fingerprint()` refuses and says why — the rows you hold are not one set the platform returned —, as R's
+  `sondavi_fingerprint()` does; for a published result fetch everything or take a snapshot.
+* `con.deleted(42, since=last_run)` names the responses deleted since — by your team, at a person's request,
+  or by the retention period — with their `response_id` and when they went; drop them from the rows you
+  keep (README, "Fetching only what is new"). They stayed in such a copy for good. Needs platform 0.140 or
+  later; the platform remembers a deletion for two years.
+* A `datetime` with a time zone, or an ISO string with `+01:00`, is that moment (one without a zone is UTC). The
+  platform used to read it as UTC with the zone dropped, and every incremental run lost the last one or two hours.
+* `fingerprint()` names every row you hold: the number of rows of the whole walk (it said the first page's), and a
+  digest over all pages, whatever `page_size`, with `max_rows` exactly the rows kept.
+* The rows `responses()` returns know the kind of each question (`rows.types`): `unnest(rows)` and
+  `options(rows)` give a ranking its places instead of reading it as ticked options (every place was 1). So does
+  a list made of them — the README's `[r for r in rows if r["response_status"] == "complete"]`, a slice, `filter()`:
+  each row knows the types too. Rows that know no types say so with a warning, which names the line of your script
+  that called.
+* `scale(..., score=)` on data that are not unnested raises `use scale(unnest(data), score=...)` instead of giving
+  NaN for every row.
+* In `waves()` a response without a respondent ID (collected while the study was anonymous) is a row of its own.
+  All such responses were gathered into one row, and every one but the last was lost without a warning.
+* The docstring of `responses()` says what `include_test=True` does: the responses of the test link **instead of**
+  the real ones.
+* `frame()` of a study without responses gives 0 rows with the codebook's columns (it had no column at all), so a
+  script written before the field opens runs.
+* `fingerprint()` names the study (`survey 42, 318 rows, …`), and after `waves()` every study joined — it gave the
+  last one fetched, without its id.
+* The rows of `snapshot_responses()` say how many recorded responses are gone now (`rows.missing_rows`); the
+  README's example printed the count from when the snapshot was made.
+* `markings(..., frame=True)` and `conversations(..., frame=True)` give a pandas DataFrame with its columns also when
+  there is no row; `markings()` takes a frame from `frame()` as well.
+* `unnest()` writes a File Upload answer as the export does: the question's field naming each file
+  (`drawing.png (image/png, 98 bytes)`), then `drawing.name`, `drawing.type` and `drawing.size` (bytes, together).
+  It spread the files by position (`drawing.0.name` … `drawing.0.content`), a different number of fields for every
+  number of files.
+* A list the platform keeps about the link (`meta_url_params_from_default`) stays one value, as in the export
+  (`welle; gruppe`); `unnest()` made an option field of each name. `options()` leaves it alone too: it spread it and
+  warned that "a ranking's places cannot be told" for a field that is no question.
+* `snapshot(since=)` takes a `datetime` as `responses(since=)` does; it raised "Object of type datetime is not JSON
+  serializable".
+* In `waves()` a wave without responses yet brings its columns, empty (`response_id_w2`, `q1_w2` …), as R does and as
+  `frame()` of such a study: `df["q1_w2"]` was a `KeyError` until the wave's first response.
+* With a codebook (a frame from `frame()` carries it; for rows pass `codebook=con.codebook(42)`), `unnest()` gives a
+  question every field the codebook names for it, in its order, empty where nothing was answered yet — the export's
+  columns. It made a field only of what an answer held, so a script that ran on today's data failed on tomorrow's.
+* `responses(changed_since=)` that finds nothing new keeps what kind of question each answer is: `kept + fresh` lost
+  it, and `unnest()` read every place of a ranking as a ticked option again.
+* The help of `waves()` says what becomes of a response without a respondent ID (a row of its own) and why the joined
+  rows can be more than the platform's export of the series.
+* `include_test=True` says with a warning (`sondavi.OnlyTestResponses`) that it gives the test responses **instead
+  of** the real ones (`responses()`, `iter_responses()`, `deleted()`, `files()`, `snapshot()`): the name reads like
+  "as well". `warnings.filterwarnings("ignore", category=sondavi.OnlyTestResponses)` quiets it.
+* `__shown` stays one field in `unnest()`. From platform 0.140 on, every response carries the platform's record of
+  what the person was shown, and `unnest()` made some 30 fields of it (`__shown.v`, `__shown.q`,
+  `__shown.rows.<matrix>` …), different from response to response and missing for older ones. It is no answer:
+  to tell "shown, but not answered" from "not shown", use "Download with options…" on the survey's Responses page
+  and tick "Mark questions shown but not answered". Named in `columns`, it is spread, its lists staying lists (no field
+  per name, no warning); the README shows how to tell "shown, left blank".
+* `codebook()` says in its help what a value the randomizer sets for each experimental group carries:
+  `values_per_group`, which group gets which value (platform 0.140 or later).
+* An option added to a running survey is `None`, not 0, in `options()` for a response begun before it came in, and
+  so is one taken out for a response begun after: that person could not choose it. The codebook's value labels carry
+  `offered` for that — the times an option was offered (`from`, `until`), only for an option that came or went while
+  the survey ran. Needs platform 0.140 or later; without `started_at` in the rows it stays 0.
+
 # sondavi 0.11.1
 
 * `unnest()` no longer makes a field of an empty row or entry. A dynamic matrix nobody filled in arrives as a list

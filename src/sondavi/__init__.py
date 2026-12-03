@@ -17,11 +17,11 @@ without a connection or a token:
     print(verify("study.csv", "study.certificate.json"))
 """
 
-from .client import Connection, ApiError, BudgetExhausted, connect, unnest, options, markings, conversations, items, scale
+from .client import Connection, ApiError, BudgetExhausted, OnlyTestResponses, connect, unnest, options, markings, conversations, items, scale
 from .snapshots import Snapshot
 from .certificates import Verification, verify
 from .simulations import Simulation  # attaches components(), simulate(), … to Connection
 
-__all__ = ["connect", "Connection", "ApiError", "BudgetExhausted", "Snapshot", "Simulation", "unnest", "options", "markings",
+__all__ = ["connect", "Connection", "ApiError", "BudgetExhausted", "OnlyTestResponses", "Snapshot", "Simulation", "unnest", "options", "markings",
            "conversations", "items", "scale", "verify", "Verification"]
-__version__ = "0.11.1"
+__version__ = "0.12.0"

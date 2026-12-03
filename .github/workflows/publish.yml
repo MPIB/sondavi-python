@@ -1,0 +1,39 @@
+name: Publish to PyPI
+
+# Started by hand (Actions → Publish to PyPI → Run workflow, choosing the version's tag), never by a push: a release
+# goes to PyPI only when someone means it. PyPI trusts this workflow through Trusted Publishing — no token is stored
+# here. Set up once on pypi.org under the project's Publishing settings: owner MPIB, repository sondavi-python,
+# workflow publish.yml, environment pypi.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install build twine
+      - run: python -m build
+      - run: twine check dist/*
+      # The same checks as Tests, on what is about to be published.
+      - run: pip install dist/*.whl && python tests/run.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

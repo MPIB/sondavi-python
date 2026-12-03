@@ -74,6 +74,17 @@ def connect(base_url: str, token: str | None = None) -> "Connection":
     return Connection(base_url.rstrip("/"), token)
 
 
+
+class OnlyTestResponses(UserWarning):
+    """`include_test=True` was given: the rows are the test responses only, not the real ones as well."""
+
+
+def _test_only(include_test: bool, what: str) -> None:
+    """Says that `include_test=True` gives test responses INSTEAD of the real ones (pakete-2811-02, round 7): the name reads
+    like "as well", and 153 test rows came where 15 real ones were meant. Raised at the caller's line."""
+    if include_test:
+        warnings.warn(f"include_test=True gives {what} only, not the real ones.", OnlyTestResponses, stacklevel=3)
+
 @dataclass
 class Connection:
     base_url: str
@@ -143,12 +154,18 @@ class Connection:
         scale; both are None when the scale has no numbers (marked, but nothing to reverse).
         Its reversed copy is (min + max) − answer, which `unnest()` adds as `<name>_r`. The
         copy is not a variable here: the API lists what its rows hold.
+
+        A value the study's randomizer sets for each experimental group (a condition code, a
+        dose) carries `values_per_group: {"groups": [{"group": "A", "value": "C1"}, ...],
+        "otherwise": ""}` — which group gets which value, and what someone without a group gets
+        (platform 0.140 or later).
         """
         return self._request("GET", f"surveys/{survey_id}/codebook")["variables"]
 
     def responses(self, survey_id: int, since: str | None = None,
                   include_test: bool = False, page_size: int = 500,
-                  max_rows: float = float("inf"), parse_dates: bool = True) -> list[dict]:
+                  max_rows: float = float("inf"), parse_dates: bool = True,
+                  changed_since: str | None = None) -> list[dict]:
         """All responses, walking the pages for you.
 
         These are the same rows as the platform's JSON export, which means **partial
@@ -159,43 +176,133 @@ class Connection:
         `response_status` - `"complete"`, `"partial"` or `"screened_out"`:
         `[r for r in rows if r["response_status"] == "complete"]`.
 
+        `since` gives the responses created at or after a moment; `changed_since` those created
+        or changed since — a response begun before and finished after it too. A `datetime` with
+        a time zone or an ISO string with an offset is that moment; one without a zone is UTC.
+        To fetch what is new since the last run, keep the time of the run and replace the rows
+        you had by `response_id`:
+        `fresh = con.responses(42, changed_since=last_run)`.
+
+        `include_test=True` gives the responses collected through the test link **instead of**
+        the real ones, not in addition to them; a warning (`OnlyTestResponses`) says so.
+
         Afterwards, `fingerprint()` gives the line that belongs next to a published
         result; for a citable dataset use `snapshot()`.
         """
-        return list(self.iter_responses(survey_id, since, include_test, page_size, max_rows,
-                                        parse_dates))
+        _test_only(include_test, "the test responses")
+        rows = Rows(self._iter_responses(survey_id, since, include_test, page_size, max_rows,
+                                         parse_dates, changed_since=changed_since))
+        # What kind of question each answer is (pakete-2811-01): without it a ranking's list read as ticked options,
+        # every place 1. The answers stay as stored; only options() and unnest() look at it.
+        # Also when nothing came (pakete-2811-53): the daily run that finds nothing new is the most common one, and
+        # `kept + fresh` lost the types — every place of a ranking 1 again.
+        rows.types = self._types(survey_id)
+        return _with_types(rows)
+
+    def _types(self, survey_id: int) -> dict:
+        try:
+            return {v.get("name"): v.get("surveyjs_type") for v in self.codebook(survey_id)}
+        except ApiError:
+            return {}
 
     def iter_responses(self, survey_id: int, since: str | None = None,
                        include_test: bool = False, page_size: int = 500,
-                       max_rows: float = float("inf"), parse_dates: bool = True) -> Iterator[dict]:
+                       max_rows: float = float("inf"), parse_dates: bool = True,
+                       changed_since: str | None = None) -> Iterator[dict]:
         """The same, one row at a time — for studies too large to hold at once."""
-        query = {"per_page": page_size, "since": since}
+        _test_only(include_test, "the test responses")
+        return self._iter_responses(survey_id, since, include_test, page_size, max_rows, parse_dates,
+                                    changed_since=changed_since)
+
+    def _iter_responses(self, survey_id: int, since: str | None = None,
+                        include_test: bool = False, page_size: int = 500,
+                        max_rows: float = float("inf"), parse_dates: bool = True,
+                        changed_since: str | None = None) -> Iterator[dict]:
+        query = {"per_page": page_size, "since": _moment(since), "changed_since": _moment(changed_since)}
         if include_test:
             query["include_test"] = 1
 
         seen = 0
         cursor = None
+        first = True
         while True:
             if cursor is not None:
                 query["cursor"] = cursor
+            # No more rows asked for than kept (pakete-2811-35): the fingerprint names exactly the rows you hold.
+            if max_rows != float("inf"):
+                query["per_page"] = max(1, min(page_size, int(max_rows - seen)))
             body = self._request("GET", f"surveys/{survey_id}/responses", query)
+            meta = body["meta"]
 
-            if seen == 0:
-                self.last_fingerprint = body["meta"].get("fingerprint")
-                self.last_timezone = body["meta"].get("timezone") or "UTC"
+            if first:
+                first = False
+                self.last_fingerprint = dict(meta.get("fingerprint") or {}, survey_id=survey_id)
+                if changed_since is not None:
+                    self.last_fingerprint["changed_since"] = changed_since
+                self.last_timezone = meta.get("timezone") or "UTC"
                 # The columns of the people's panel (`panel`, `panel_<column>`): they describe the
                 # person, not one response — `waves()` keeps them once.
-                self.last_panel_columns = list(body["meta"].get("panel_columns") or [])
+                self.last_panel_columns = list(meta.get("panel_columns") or [])
+            # The digest of every row of the walk, carried from page to page (pakete-2811-35); a platform
+            # without it gives the first page's.
+            chain = (meta.get("fingerprint") or {}).get("chain")
+            if chain:
+                query["chain_from"] = chain
+                self.last_fingerprint["digest"] = chain
 
             for row in body["data"]:
                 if seen >= max_rows:
                     return
                 seen += 1
+                self.last_fingerprint["rows"] = seen
                 yield _with_real_dates(row, self.last_timezone) if parse_dates else row
 
-            cursor = body["meta"].get("next_cursor")
-            if cursor is None or not body["data"]:
+            cursor = meta.get("next_cursor")
+            if cursor is None or not body["data"] or seen >= max_rows:
                 return
+
+    def deleted(self, survey_id: int, since=None, include_test: bool = False) -> list[dict]:
+        """The responses deleted since a moment — by your team, at a participant's request, or when the
+        study's retention period ran out: `[{"response_id": 17, "deleted_at": datetime(...)}]`, oldest
+        deletion first, nothing else of them.
+
+        A copy brought up to date with `changed_since` never hears of them; drop these ids from it:
+
+            fresh = con.responses(42, changed_since=last_run)
+            gone = {r["response_id"] for r in con.deleted(42, since=last_run)}
+            ids = {r["response_id"] for r in fresh} | gone
+            rows = [r for r in rows if r["response_id"] not in ids] + fresh
+
+        `since` takes the forms `responses()` takes. The platform remembers a deletion for two years
+        (`con.last_kept_days`); a copy brought up to date less often should be fetched in full again.
+        `include_test=True` lists the deleted test responses **instead of** the real ones; a warning says so.
+        """
+        import datetime as _dt
+
+        _test_only(include_test, "the deleted test responses")
+        query = {"per_page": 5000, "since": _moment(since)}
+        if include_test:
+            query["include_test"] = 1
+        rows: list[dict] = []
+        cursor = None
+        while True:
+            if cursor is not None:
+                query["cursor"] = cursor
+            try:
+                body = self._request("GET", f"surveys/{survey_id}/deleted", query)
+            except ApiError as err:
+                if err.status != 404:
+                    raise
+                # The route is new: an older platform knows the study but not this question about it.
+                raise ApiError(404, f"{err}" + " If the study is in your token's scope, the platform may be older than "
+                               "version 0.140, the first to say which responses were deleted.") from None
+            for row in body["data"]:
+                rows.append({"response_id": row["response_id"],
+                             "deleted_at": _dt.datetime.fromisoformat(str(row["deleted_at"]).replace("Z", "+00:00"))})
+            self.last_kept_days = (body.get("meta") or {}).get("kept_days")
+            cursor = (body.get("meta") or {}).get("next_cursor")
+            if cursor is None or not body["data"]:
+                return rows
 
     def files(self, survey_id: int, folder: str | None = None,
               include_test: bool = False) -> list[dict]:
@@ -215,12 +322,13 @@ class Connection:
         (inside the ZIP), `sha256`, and `local_path` — where the file now is on this
         computer. Join it to `responses()` over `response_id`.
 
-        `include_test=True` gives the files of the test responses instead.
+        `include_test=True` gives the files of the test responses instead; a warning says so.
         """
         import csv
         import io
         import zipfile
 
+        _test_only(include_test, "the files of the test responses")
         query = {"include_test": 1} if include_test else None
         try:
             content = self._request("GET", f"surveys/{survey_id}/files", query, raw=True)
@@ -258,13 +366,27 @@ class Connection:
         different rows. Record this, and a later run that differs is recognisable as a
         different dataset rather than a silent correction. For something citable, use
         `snapshot()`.
+
+        After a fetch of the changes only (`changed_since`) there is no such line: the rows you hold — the earlier ones
+        brought up to date — are not one set the platform returned. Fetch them with `responses()` again, or take a
+        snapshot. R's `sondavi_fingerprint()` says the same.
         """
+        # pakete-2811-55 (round 8): the line named the empty last fetch while 16 rows were held.
         fp = getattr(self, "last_fingerprint", None)
         if not fp:
             raise RuntimeError("Nothing fetched yet — call responses() first.")
+        if fp.get("changed_since") is not None:
+            raise RuntimeError("The last fetch brought only the changes since " + str(fp["changed_since"]) + ": the rows you "
+                               "hold are not one set the platform returned. To cite them, fetch them again with "
+                               "responses(), or take a snapshot.")
 
-        return (f"{fp.get('rows')} rows, fetched {fp.get('generated_at')}, "
-                f"digest {str(fp.get('digest', ''))[:16]}")
+        # After waves(), one part per study joined (pakete-2811-15: the line named the last wave fetched, without its id).
+        def line(part):
+            survey = f"survey {part['survey_id']}, " if part.get("survey_id") is not None else ""
+            return (f"{survey}{part.get('rows')} rows, fetched {part.get('generated_at')}, "
+                    f"digest {str(part.get('digest', ''))[:16]}")
+
+        return "; ".join(line(part) for part in fp["waves"]) if fp.get("waves") else line(fp)
 
     def waves(self, survey_ids: list[int], names: list[str] | None = None,
               by: str = "respondent_id", **kwargs) -> list[dict]:
@@ -283,6 +405,12 @@ class Connection:
 
         The match needs an identifier, so the token must carry the respondent ability
         and the studies must not be anonymous.
+
+        A response without the identifier — collected while the study was anonymous —
+        matches nobody: it stays a row of its own, with only its own wave's fields. The
+        platform's export of the study series leaves such responses out and says how many,
+        so this list can have more rows than that file. Partial and screened-out responses
+        are rows too, as in `responses()`; filter on `response_status_<wave>` for complete ones.
         """
         if len(survey_ids) < 2:
             raise ValueError("Give at least two studies to join.")
@@ -292,9 +420,17 @@ class Connection:
             raise ValueError("`names` must have one entry per study.")
 
         joined: dict[Any, dict] = {}
+        parts = []
+        empty_columns: list[str] = []
         for survey_id, label in zip(survey_ids, labels):
             rows = self.responses(survey_id, **kwargs)
+            parts.append(dict(getattr(self, "last_fingerprint", None) or {}))
             person = set(getattr(self, "last_panel_columns", []) or [])
+            if not rows:
+                # A wave without responses yet brings its columns, empty, as R does and frame() of such a study
+                # (pakete-2811-47): a script written for the wave runs before it starts.
+                names = [*ROW_COLUMNS, *(v.get("name") for v in self.codebook(survey_id) if v.get("name") not in ROW_COLUMNS)]
+                empty_columns += [f"{name}_{label}" for name in names if name and name != by and name not in person]
 
             if rows and by not in rows[0]:
                 raise ApiError(200, (
@@ -305,7 +441,10 @@ class Connection:
                 ))
 
             for row in rows:
-                target = joined.setdefault(row[by], {by: row[by]})
+                # A response without a key (collected while the study was anonymous) is a row of its own
+                # (pakete-2811-43): under the key None every such response became one person.
+                key = row[by] if row[by] not in (None, "") else object()
+                target = joined.setdefault(key, {by: row[by]})
                 for key, value in row.items():
                     if key == by:
                         continue
@@ -315,6 +454,12 @@ class Connection:
                         continue
                     target[f"{key}_{label}"] = value
 
+        for target in joined.values():
+            for column in empty_columns:
+                target.setdefault(column, None)
+
+        # The joined data come from every wave: fingerprint() names each, not the last one fetched.
+        self.last_fingerprint = {"waves": parts}
         return list(joined.values())
 
     def frame(self, survey_id: int, **kwargs):
@@ -340,6 +485,13 @@ class Connection:
 
         df = pd.DataFrame(self.responses(survey_id, **kwargs))
         if df.empty:
+            # Before the first response (pakete-2811-14): 0 rows with the columns of the codebook, so a script written
+            # before the field opens runs — `df["q1"]` was a KeyError on a frame without any column.
+            codebook = self.codebook(survey_id)
+            names = [*ROW_COLUMNS, *(v["name"] for v in codebook if v.get("name") not in ROW_COLUMNS)]
+            df = pd.DataFrame(columns=names)
+            df.attrs["mpi_fingerprint"] = getattr(self, "last_fingerprint", None)
+            df.attrs["sondavi_codebook"] = codebook
             return df
 
         # No date handling here: `responses()` already yields real datetimes, which pandas
@@ -356,6 +508,10 @@ class Connection:
         # Unnested after the codebook rather than before, so the cells are labelled by the
         # same code path as `unnest(con.frame(42))` - one way to get a column, one result.
         return unnest(df) if spread else df
+
+
+# What every row of the API holds (resources/api/openapi-v1.json, ResponseRow, required): the first columns of a frame without rows.
+ROW_COLUMNS = ["response_id", "response_status", "completed_at", "started_at"]
 
 
 def _explain(status: int, message: str) -> str:
@@ -423,6 +579,91 @@ def _with_status_categories(df):
     return df
 
 
+# pakete-2811-57 (round 8): a list filtered by hand lost the types, and every place of a ranking was 1 again.
+class Row(dict):
+    """One row of `responses()`: the answers as stored, and in `types` what kind of question each is — the same dict as
+    its `Rows`. A list of rows filtered or sliced by hand (`[r for r in rows if …]`, the README's first recipe) is a plain
+    list; its rows still know their types, so `unnest()` and `options()` tell a ranking's order from ticked options."""
+    types: dict = {}
+
+
+def _types_of(data) -> dict:
+    """The question types of rows: of the `Rows`, else of the rows themselves (a list made of them)."""
+    types = getattr(data, "types", None)
+    if types:
+        return dict(types)
+    if isinstance(data, list):
+        for row in data:
+            if isinstance(row, Row) and row.types:
+                return dict(row.types)
+    return {}
+
+
+def _with_types(rows: "Rows") -> "Rows":
+    """Every row of `rows` as a `Row` that knows the types of the whole."""
+    for i, row in enumerate(rows):
+        if not isinstance(row, Row):
+            row = Row(row)
+            rows[i] = row
+        row.types = rows.types
+    return rows
+
+
+def _outside_stacklevel() -> int:
+    """The `stacklevel` that names the first line outside this package (pakete-2811-57: the warning named
+    client.py, the line of `unnest()` inside, not the user's)."""
+    import inspect
+    package = os.path.dirname(os.path.abspath(__file__))
+    for level, frame in enumerate(inspect.stack()[1:], start=1):
+        if not os.path.abspath(frame.filename).startswith(package + os.sep):
+            return level
+    return 2
+
+
+class Rows(list):
+    """What `responses()` returns: the rows, and in `types` what kind of question each answer
+    belongs to (from the codebook), so that `options()` and `unnest()` tell a ranking's order
+    from ticked options. The answers themselves are as stored."""
+    types: dict = {}
+    # A snapshot's replay: how many of its recorded responses are gone since (see `snapshot_responses()`).
+    missing_rows: int = 0
+
+    # Rows put together keep what kind of question each answer is (pakete-2811-50): the README's
+    # `[r for r in rows if …] + fresh` gave a plain list, and unnest() read a ranking's places as ticked options, every
+    # place 1. `list + Rows` comes here first, because Rows is a subclass of list.
+    def __add__(self, other):
+        return self._joined(list(self) + list(other), self, other)
+
+    def __radd__(self, other):
+        return self._joined(list(other) + list(self), other, self)
+
+    @staticmethod
+    def _joined(rows, first, second):
+        out = Rows(rows)
+        out.types = {**_types_of(first), **_types_of(second)}
+        # A copy brought up to date with `changed_since` (the README's recipe) is no set the platform returned: its
+        # fingerprint is not the one of the last fetch (pakete-2811-55).
+        out.updated = True
+        return _with_types(out)
+
+
+def _moment(value):
+    """A moment for `since`/`changed_since`: a datetime with its zone as an ISO string (one without a
+    zone is UTC, like the timestamps), a date as its day, a string as given."""
+    import datetime as _dt
+    if value is None:
+        return None
+    if isinstance(value, _dt.datetime):
+        return value.isoformat() if value.tzinfo else value.replace(tzinfo=_dt.timezone.utc).isoformat()
+    if isinstance(value, _dt.date):
+        return value.isoformat()
+    return str(value)
+
+
+# What a person was shown, the platform's record of the visit: unnest() keeps it as one value.
+SHOWN = "__shown"
+
+
 def unnest(rows, columns: list[str] | None = None, codebook: list[dict] | None = None, options: bool = True):
     """Spread nested answers into one field each.
 
@@ -436,6 +677,10 @@ def unnest(rows, columns: list[str] | None = None, codebook: list[dict] | None =
     is a list of values and stays one field: there the list IS the answer. Right after it
     come one field per option, as in the export files (see `options()`); `options=False`
     leaves them out.
+
+    `__shown` stays one field: it is the platform's record of what the person was shown
+    (platform 0.140 and later), kept for every response from then on, not an answer. Name
+    it in `columns` to spread it all the same.
 
     An image marking answer becomes one field per marking type, as in the export:
     painted cells as row runs ("12:31-40 13:30" = row 12, columns 31 to 40, and row 13,
@@ -459,18 +704,40 @@ def unnest(rows, columns: list[str] | None = None, codebook: list[dict] | None =
         return _unnest_frame(rows, columns, codebook, options)
 
     copies = _reversed_copies(codebook or [])
-    out = []
+    leaves = _codebook_leaves(codebook or [])
+    out = Rows()
+    out.types = _types_of(rows)
     lists: dict[str, None] = {}
 
     for row in rows:
         flat: dict = {}
+        # A question the codebook names fields of gets them all, answered or not (pakete-2811-29), where the row
+        # would have held it: also a row without the question.
+        for parent in leaves:
+            if parent not in row and (columns is None or parent in columns):
+                row = {**row, parent: None}
         for key, value in row.items():
             if columns is not None and key not in columns:
                 flat[key] = value
                 continue
-            for name, leaf in _flatten_answer(value, key).items():
+            # What the person was shown (`__shown`, platform 0.140) is the platform's record of the visit, not an
+            # answer: it stays one value, as in the platform's JSON file. Spread, it made some 30 fields that differ
+            # from response to response. Name it in `columns` to spread it all the same.
+            if key == SHOWN and columns is None:
+                flat[key] = value
+                continue
+            # What the platform keeps about the link (meta_url_params_from_default) is one value, as in the export
+            # file (pakete-2811-21) — not an option field each.
+            if key.startswith("meta_") and isinstance(value, list):
+                flat[key] = _joined(value)
+                continue
+            pieces = _flatten_answer(value, key)
+            if key in leaves:
+                pieces = _in_codebook_order(pieces, leaves[key], key)
+            for name, leaf in pieces.items():
                 flat[name] = leaf
-                if _is_option_list(leaf):
+                # What the platform keeps about the visit (`__shown.q` …) holds lists of names, no ticked options.
+                if _is_option_list(leaf) and not name.startswith("__"):
                     lists[name] = None
                 if name in copies and copies[name]["name"] not in row:
                     flat[copies[name]["name"]] = _reversed(leaf, copies[name]["sum"])
@@ -478,15 +745,19 @@ def unnest(rows, columns: list[str] | None = None, codebook: list[dict] | None =
 
     if options and lists:
         out = _spread_options(out, names=list(lists), codebook=codebook)
-    return out
+    return _with_types(out) if isinstance(out, Rows) else out
 
 
 def _unnest_frame(df, columns: list[str] | None, codebook: list[dict] | None, options: bool = True):
     import pandas as pd
 
     codebook = df.attrs.get("sondavi_codebook") if codebook is None else codebook
+    df = df.copy()
+    for column in [c for c in df.columns if str(c).startswith("meta_") and df[c].dtype == object]:
+        df[column] = df[column].map(lambda v: _joined(v) if isinstance(v, list) else v)
     nested = [c for c in df.columns
-              if df[c].dtype == object and df[c].map(lambda v: isinstance(v, (dict, list))).any()]
+              if df[c].dtype == object and df[c].map(lambda v: isinstance(v, (dict, list))).any()
+              and (c != SHOWN or columns is not None)]
     targets = nested if columns is None else [c for c in nested if c in columns]
     if not targets:
         return df
@@ -500,6 +771,10 @@ def _unnest_frame(df, columns: list[str] | None, codebook: list[dict] | None, op
         # stray column of None named after the question would be a variable nobody asked.
         flats = [{} if _is_missing(v) else _flatten_answer(v, column) for v in df[column]]
         names = list(dict.fromkeys(k for flat in flats for k in flat))
+        # Every field the codebook names for the question, in its order, answered or not (pakete-2811-29).
+        own = _codebook_leaves(codebook or []).get(column)
+        if own:
+            names = list(_in_codebook_order(dict.fromkeys(names), own, column))
         # From the dicts, so pandas infers the types exactly as it does for frame()'s own rows.
         spread = pd.DataFrame(flats, columns=names, index=df.index)
         # The codebook used to reach the cells only when it happened to be applied after
@@ -512,7 +787,8 @@ def _unnest_frame(df, columns: list[str] | None, codebook: list[dict] | None, op
     out = pd.concat(parts, axis=1)
     out.attrs = dict(df.attrs)
     if options:
-        lists = [c for c in out.columns if out[c].dtype == object and _holds_options(list(out[c]))]
+        lists = [c for c in out.columns
+                 if out[c].dtype == object and not str(c).startswith("__") and _holds_options(list(out[c]))]
         if lists:
             out = _spread_options(out, names=lists, codebook=codebook)
     return out
@@ -526,6 +802,9 @@ def _flatten_answer(value: Any, prefix: str) -> dict:
     # So is an AI interview: the export's columns, not one per message (see conversations()).
     if _is_interview_answer(value):
         return _interview_columns(value, prefix)
+    # And a File Upload answer: the question's own column and .name/.type/.size, as the export (pakete-2811-03).
+    if _is_file_answer(value):
+        return _file_columns(value, prefix)
 
     if not isinstance(value, (dict, list)) or not value:
         return {prefix: value}
@@ -551,6 +830,80 @@ def _flatten_answer(value: Any, prefix: str) -> dict:
     return flat
 
 
+def _codebook_leaves(codebook: list[dict]) -> dict[str, list[str]]:
+    """The fields the codebook names for each nested question (its `parent`), in the codebook's order."""
+    leaves: dict[str, list[str]] = {}
+    for variable in codebook or []:
+        parent, name = variable.get("parent"), variable.get("name")
+        if isinstance(parent, str) and isinstance(name, str) and name != parent and name.startswith(parent + "."):
+            leaves.setdefault(parent, []).append(name)
+    return leaves
+
+
+def _in_codebook_order(pieces: dict, leaves: list[str], key: str) -> dict:
+    """The codebook's fields first, in its order (None where the answer had none), then what else the answer held."""
+    ordered = {name: pieces.get(name) for name in leaves}
+    for name, value in pieces.items():
+        if name not in ordered and not (name == key and value is None):
+            ordered[name] = value
+    return ordered
+
+
+def _joined(values: list) -> str:
+    """A list as the export file writes it in one cell."""
+    return "; ".join("" if v is None else str(v) for v in values)
+
+
+def _is_file_answer(value: Any) -> bool:
+    """A File Upload answer: a list of files, each with a name and its content (the platform's rule)."""
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(f, dict) and "name" in f and "content" in f for f in value)
+
+
+def _file_size(file: dict) -> int | None:
+    """Bytes of one file: stored with a reference, worked out from a data URL of before."""
+    size = file.get("size")
+    if isinstance(size, numbers.Number) and not isinstance(size, bool):
+        return int(size)
+    if isinstance(size, str) and re.fullmatch(r"\s*-?\d+(\.\d+)?\s*", size):
+        return int(float(size))
+    content = file.get("content")
+    if isinstance(content, str) and content.startswith("data:") and "," in content:
+        head, body = content.split(",", 1)
+        if ";base64" in head:
+            return math.floor(len(body.rstrip("=")) * 3 / 4)
+    return None
+
+
+def _readable_size(size: int) -> str:
+    # PHP's round(): halves away from zero (Python's round() goes to the even number).
+    if size < 1024:
+        return f"{size} bytes"
+    if size < 1048576:
+        return f"{math.floor(size / 1024 + 0.5)} KB"
+    mb = math.floor(size / 1048576 * 10 + 0.5) / 10
+    return f"{int(mb) if mb.is_integer() else mb} MB"
+
+
+def _file_columns(value: list, prefix: str) -> dict:
+    """The export's columns of a File Upload answer (App\\Support\\FileColumns, ResponseFiles::describe())."""
+    def name_of(f):
+        return str(f.get("name") or "").strip() or "file"
+
+    def described(f):
+        size = _file_size(f)
+        parts = [p for p in (str(f.get("type") or "").strip(), None if size is None else _readable_size(size)) if p]
+        return name_of(f) + (f" ({', '.join(parts)})" if parts else "")
+
+    sizes = [s for s in (_file_size(f) for f in value) if s is not None]
+    return {
+        prefix: "; ".join(described(f) for f in value),
+        f"{prefix}.name": "; ".join(name_of(f) for f in value),
+        f"{prefix}.type": "; ".join(str(f.get("type") or "").strip() for f in value),
+        f"{prefix}.size": sum(sizes) if sizes else None,
+    }
+
+
 def _is_option_list(value: Any) -> bool:
     """The options chosen, in order: a non-empty list of single values."""
     return isinstance(value, list) and bool(value) and all(not isinstance(v, (dict, list)) for v in value)
@@ -562,6 +915,34 @@ def _holds_options(cells: list) -> bool:
         _is_option_list(c) or c is None or c == [] or (not isinstance(c, (dict, list)) and _is_missing(c)) for c in cells)
 
 
+def _utc(moment) -> "datetime | None":
+    """A time as the API writes it (ISO with Z, or 'Y-m-d H:i:s' in UTC) or a datetime, as an aware datetime."""
+    if moment is None or moment != moment:   # None or NaT/NaN
+        return None
+    if isinstance(moment, str):
+        try:
+            moment = datetime.fromisoformat(moment.replace("Z", "+00:00").replace(" ", "T"))
+        except ValueError:
+            return None
+    if hasattr(moment, "to_pydatetime"):
+        moment = moment.to_pydatetime()
+    if not isinstance(moment, datetime):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=_timezone.utc)
+
+
+def _offered_at(windows, began) -> "bool | None":
+    """Could a response begun at `began` choose an option offered in `windows`? None when it cannot be told."""
+    began = _utc(began)
+    if not windows or began is None:
+        return None
+    for window in windows:
+        start, end = _utc(window.get("from")), _utc(window.get("until"))
+        if (start is None or start <= began) and (end is None or began < end):
+            return True
+    return False
+
+
 def options(data, names: list[str] | None = None, codebook: list[dict] | None = None):
     """One field per option of a question with several answers.
 
@@ -569,7 +950,9 @@ def options(data, names: list[str] | None = None, codebook: list[dict] | None = 
     because that is how the platform stores it. For a table or a model you usually want a
     field per option, as the platform's export files have them: `devices.phone` is 1 when the
     option was chosen, 0 when the question was answered without it and None when the question
-    was not answered. For a ranking the field holds the option's place, 1 being the first.
+    was not answered — or when the option was added to the questionnaire after the response
+    began, or taken out before (`offered` in the codebook's value labels). For a ranking the
+    field holds the option's place, 1 being the first.
 
     The options and their order come from the codebook — SurveyJS' own "None", "Other" and
     "Don't know" included —; an answer the codebook does not list (an option deleted later)
@@ -585,6 +968,8 @@ def options(data, names: list[str] | None = None, codebook: list[dict] | None = 
     if codebook is None and frame:
         codebook = data.attrs.get("sondavi_codebook")
     variables = {v.get("name"): v for v in (codebook or [])}
+    # Without a codebook the rows of responses() still say which answer is a ranking (pakete-2811-01).
+    types = _types_of(data) or dict((data.attrs.get("sondavi_types") if frame else None) or {})
     if frame:
         fields = list(data.columns)
         cells = {f: list(data[f]) for f in fields}
@@ -592,12 +977,22 @@ def options(data, names: list[str] | None = None, codebook: list[dict] | None = 
         fields = list(dict.fromkeys(k for row in data for k in row))
         cells = {f: [row.get(f) for row in data] for f in fields}
     if names is None:
-        names = [f for f in fields if _holds_options(cells[f])]
+        # The questions only: what the platform keeps about the visit (meta_…, __…) is no list of options
+        # (pakete-2811-46: the URL parameters the page filled in were spread and warned about as a ranking).
+        names = [f for f in fields if _holds_options(cells[f]) and not f.startswith(("meta_", "__"))]
     for name in names:
         if name not in cells:
             raise KeyError(f"Not a field of the data: {name!r}")
         if not _holds_options(cells[name]):
             raise ValueError(f"{name!r} holds no list of options.")
+
+    # Said only when nothing at all tells the kinds apart: a codebook's own gaps (the fields of a loop) are no reason.
+    unknown = [n for n in names if n not in types] if not variables else []
+    if unknown:
+        warnings.warn(
+            f"Without the codebook, {', '.join(repr(n) for n in unknown[:3])}{' …' if len(unknown) > 3 else ''} "
+            "read as ticked options: a ranking's places cannot be told from them. Pass codebook=con.codebook(<id>), "
+            "or use the rows responses() returns, which know their question types.", stacklevel=_outside_stacklevel())
 
     added: dict[str, dict[str, list]] = {}
     for name in names:
@@ -605,19 +1000,26 @@ def options(data, names: list[str] | None = None, codebook: list[dict] | None = 
         known = [_value_key(label.get("value")) for label in variable.get("value_labels") or []]
         seen = [_value_key(v) for c in cells[name] if _is_option_list(c) for v in c]
         choices = known + [o for o in dict.fromkeys(seen) if o is not None and o not in known]
-        ranking = variable.get("surveyjs_type") == "ranking"
+        ranking = (variable.get("surveyjs_type") or types.get(name)) == "ranking"
+        # An option that came or went while the survey ran (platform 0.140): None, not 0, for a response begun
+        # when it was not there to choose.
+        windows = {_value_key(label.get("value")): label["offered"]
+                   for label in variable.get("value_labels") or [] if label.get("offered")}
+        began = cells.get("started_at") or [None] * len(cells[name])
         columns: dict[str, list] = {}
         for choice in choices:
             column = []
-            for cell in cells[name]:
+            for row, cell in enumerate(cells[name]):
                 if not _is_option_list(cell):
                     column.append(None)
                     continue
                 keys = [_value_key(v) for v in cell]
                 if ranking:
                     column.append(keys.index(choice) + 1 if choice in keys else None)
+                elif choice in keys:
+                    column.append(1)
                 else:
-                    column.append(1 if choice in keys else 0)
+                    column.append(None if _offered_at(windows.get(choice), began[row]) is False else 0)
             columns[f"{name}.{choice}"] = column
         added[name] = columns
 
@@ -631,7 +1033,8 @@ def options(data, names: list[str] | None = None, codebook: list[dict] | None = 
         out.attrs = dict(data.attrs)
         return out
 
-    out = []
+    out = Rows()
+    out.types = types
     for i, row in enumerate(data):
         new_row: dict = {}
         for key, value in row.items():
@@ -927,6 +1330,12 @@ def scale(data, names: list[str] | None = None, codebook: list[dict] | None = No
             min_items = rule["min_items"]
         # A row of the score that no response answered has no column of its own: unanswered, not unknown.
         absent = [n for n in names if (n not in data.columns if frame else not any(n in row for row in data))]
+        # But data not unnested have none of them, and the matrix itself is there (pakete-2811-17): every score was NaN.
+        fields = list(data.columns) if frame else list(dict.fromkeys(k for row in data for k in row))
+        nested = sorted({n.split(".")[0] for n in names} & set(fields))
+        if names and len(absent) == len(names) and nested:
+            raise KeyError(f"The rows of {', '.join(repr(n) for n in nested)} are not columns of the data yet: "
+                           f"use scale(unnest(data), score={score!r}).")
         if frame and absent:
             data = data.assign(**{n: [None] * len(data) for n in absent})
     if method not in ("mean", "sum"):
@@ -1045,7 +1454,21 @@ def _image_marking_columns(value: dict, prefix: str) -> dict:
     return {f"{prefix}.{cat}": _cell_runs(ids or [], cols) for cat, ids in (value.get("cells") or {}).items()}
 
 
-def markings(rows: list[dict], columns: list[str] | None = None) -> list[dict]:
+# The fields of a markings() row and of a conversations() row, in their order — the columns of an empty table too.
+MARKING_FIELDS = ["response_id", "respondent_id", "completed_at", "question", "category", "row", "col",
+                  "x_norm", "y_norm", "x_px", "y_px", "image_src"]
+CONVERSATION_FIELDS = ["response_id", "respondent_id", "completed_at", "question", "mode", "message", "role",
+                       "answer", "text", "input", "at", "state"]
+
+
+def _as_frame(out: list[dict], fields: list[str], with_respondent: bool):
+    """A pandas DataFrame of the rows, with every column also when there is no row (pakete-2811-32: `[]` became a
+    DataFrame without columns, and `m[m.question == "map"]` raised AttributeError)."""
+    import pandas as pd
+    return pd.DataFrame(out, columns=[f for f in fields if with_respondent or f != "respondent_id"])
+
+
+def markings(rows: list[dict], columns: list[str] | None = None, frame: bool = False):
     """One row per marked cell or pin, for a heatmap.
 
     Image marking questions arrive as the stored answer: the image it was given on, the
@@ -1059,13 +1482,17 @@ def markings(rows: list[dict], columns: list[str] | None = None) -> list[dict]:
     cell (counted from 0 at the top left) and are None for pins. A cell covers `x_norm`
     from `col / cols` to `(col + 1) / cols`. Nothing is aggregated.
 
-        import pandas as pd
-        m = pd.DataFrame(markings(con.responses(42)))
+        m = markings(con.responses(42), frame=True)              # a pandas DataFrame
         m[m.question == "map"].groupby(["row", "col"]).size()   # people per cell
 
     `columns` limits it to some questions; default is every image marking question found.
-    `respondent_id` is included when the rows carry it.
+    `respondent_id` is included when the rows carry it. `frame=True` gives a pandas DataFrame with
+    its columns also when nobody marked anything yet; otherwise a list of dicts.
     """
+    pd = sys.modules.get("pandas")
+    if pd is not None and isinstance(rows, pd.DataFrame):
+        rows = rows.to_dict("records")
+
     found: list[str] = []
     for row in rows:
         for key, value in row.items():
@@ -1088,7 +1515,7 @@ def markings(rows: list[dict], columns: list[str] | None = None) -> list[dict]:
             for mark in _image_marking_rows(answer):
                 out.append({**lead, **mark})
 
-    return out
+    return _as_frame(out, MARKING_FIELDS, with_respondent) if frame else out
 
 
 def _image_marking_rows(answer: dict) -> list[dict]:
@@ -1153,7 +1580,7 @@ def _interview_columns(value: dict, prefix: str) -> dict:
     return out
 
 
-def conversations(rows, columns: list[str] | None = None) -> list[dict]:
+def conversations(rows, columns: list[str] | None = None, frame: bool = False):
     """One row per message of an AI interview question.
 
     An interview question arrives as its stored answer: the whole conversation, with
@@ -1163,8 +1590,7 @@ def conversations(rows, columns: list[str] | None = None) -> list[dict]:
     into a long table, the shape for coding answers, counting words or measuring how
     long people took:
 
-        import pandas as pd
-        c = pd.DataFrame(conversations(con.responses(42)))
+        c = conversations(con.responses(42), frame=True)          # a pandas DataFrame
         said = c[c.role == "respondent"]
         said.groupby("response_id").text.apply(" ".join)       # everything a person said
         said.groupby("input").size()                            # typed or spoken
@@ -1178,7 +1604,8 @@ def conversations(rows, columns: list[str] | None = None) -> list[dict]:
 
     `rows` is what `responses()` returns or a DataFrame from `frame()`, before
     `unnest()`. `columns` limits it to some questions; default is every interview
-    question found. People who never started the interview contribute no rows.
+    question found. People who never started the interview contribute no rows. `frame=True` gives a
+    pandas DataFrame with its columns also when nobody has started an interview yet; otherwise a list of dicts.
     """
     pd = sys.modules.get("pandas")
     if pd is not None and isinstance(rows, pd.DataFrame):
@@ -1216,4 +1643,4 @@ def conversations(rows, columns: list[str] | None = None) -> list[dict]:
                             "text": message.get("text"), "input": message.get("input"),
                             "at": message.get("at"), "state": message.get("state")})
 
-    return out
+    return _as_frame(out, CONVERSATION_FIELDS, with_respondent) if frame else out

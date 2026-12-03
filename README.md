@@ -15,6 +15,14 @@ df   = con.frame(42)                          # pandas, codebook applied
 
 Standard library only; `pandas` is optional and used by `frame()` alone.
 
+## Installation
+
+The package is on GitHub, not on PyPI — a package called `sondavi` there is not this one:
+
+```sh
+pip install "git+https://github.com/MPIB/sondavi-python"
+```
+
 `completed_at` and `started_at` (and `screened_out_at`, in a study that screens people out)
 arrive as real timestamps in the platform's time zone, and
 `frame()` applies the codebook — a categorical question becomes a pandas `Categorical` with
@@ -30,6 +38,9 @@ of completed participations. Every row says what became of it in `response_statu
 ```python
 done = [r for r in rows if r["response_status"] == "complete"]
 ```
+
+The rows keep what kind of question each answer is, also in a list made of them like this one,
+so `unnest(done)` gives a ranking its places.
 
 Nested answers — matrices, dynamic panels — stay nested, as the platform sends them.
 `unnest()` spreads them into one field each, under exactly the names the platform's own
@@ -58,6 +69,52 @@ rows, pass the codebook for the copies: `unnest(rows, codebook=con.codebook(42))
 
 A value the codebook has no label for (an answer to an option deleted later) is kept as a
 category of its own, named by the value, with a warning — not turned into NaN.
+
+`__shown` is the platform's record of what the person was shown (responses from platform
+0.140 on). It stays one field; `unnest(rows, columns=["__shown"])` spreads it, its lists
+staying lists. Each record names the questions shown by the name their answer is stored
+under (`q`), the rows of a matrix shown (`rows`), and for a loop one record of the same
+shape per entry (`copies`); `unknown` names the matrices and loops whose rows or entries
+could not be told apart (shown by pages, sorted, filtered). Whether a question was shown and
+left blank:
+
+```python
+from collections import Counter
+
+def was_shown(row, name):
+    record = row.get("__shown")
+    return None if record is None else name in record.get("q", [])
+
+Counter((was_shown(r, "mood"), r.get("mood") in (None, "")) for r in rows)
+# None: the response recorded nothing (older responses). A matrix row:
+# "r1" in record["rows"].get("m", []); the second entry of a loop: record["copies"]["scen"][1]
+```
+
+For a file with a code in every cell shown and left blank, use "Download with options…" on
+the survey's Responses page and tick "Mark questions shown but not answered".
+
+## Fetching only what is new
+
+```python
+recent = con.responses(42, since="2026-09-01")               # created from that day on
+fresh = con.responses(42, changed_since=last_run)            # created or changed since the last run
+gone = {r["response_id"] for r in con.deleted(42, since=last_run)}   # deleted since the last run
+ids = {r["response_id"] for r in fresh} | gone
+rows = [r for r in rows if r["response_id"] not in ids] + fresh   # the rows you had, brought up to date
+```
+
+`since` asks when a response was created, so a response begun before your last run and finished
+after it is not among them; `changed_since` brings it. A `datetime` keeps its time zone; one or a
+string without a zone is read as UTC. The rows put together keep what kind of question each answer
+is, so `unnest(rows)` still tells a ranking from ticked options.
+
+A response deleted since your last run — by your team, at the person's request, or by the study's
+retention period — is not among the fresh rows; `con.deleted()` names it, with its `response_id` and
+when it went, so the rows you keep lose it too. The platform remembers a deletion for two years:
+a copy brought up to date less often should be fetched in full again. After a fetch of the
+changes only, `con.fingerprint()` refuses: the rows you put together are not one set the platform
+returned. For a published result, fetch everything again or take a snapshot (below), which also
+names the rows that are gone.
 
 ## Scale scores
 
@@ -126,10 +183,9 @@ An image marking question (participants paint areas or set pins on a map or pict
 as the stored answer — the image, the grid, and the cells or pins. For a heatmap:
 
 ```python
-import pandas as pd
 from sondavi import markings
 
-m = pd.DataFrame(markings(rows))
+m = markings(rows, frame=True)                # a pandas DataFrame, its columns also before anyone marked
 m[(m.question == "map") & (m.category == "green")].groupby(["row", "col"]).size()
 ```
 
@@ -149,7 +205,7 @@ list of questions `.answered` and `.skipped` (already covered by an earlier answ
 ```python
 from sondavi import conversations
 
-c = pd.DataFrame(conversations(rows))        # before unnest()
+c = conversations(rows, frame=True)          # before unnest(); a DataFrame, its columns also when empty
 said = c[c.role == "respondent"]
 said.groupby("response_id").text.apply(" ".join)   # all a person said
 said.groupby("input").size()                        # typed or spoken
@@ -158,7 +214,8 @@ said.groupby("input").size()                        # typed or spoken
 Each row has `question`, `message` (its place in the conversation), `role` (interviewer or
 respondent), `answer` (the respondent's 1st, 2nd … answer), `text`, `input` (`"text"` or
 `"voice"`) and `at` (when it was written, ISO 8601 in UTC); a flow interview's messages also
-name the stage (`state`). `conversations()` takes a frame from `frame()` as well.
+name the stage (`state`). `conversations()` and `markings()` take a frame from `frame()` as well;
+without `frame=True` they give a list of dicts.
 
 A study run entirely as an interview (the whole questionnaire as a chat) stores the answers
 as usual, plus per question whether and how often the interviewer followed up and the
@@ -177,6 +234,16 @@ Fields are suffixed per wave, and **everyone seen in any wave is kept** — a pe
 did not take the follow-up is simply missing those fields. Attrition is usually what a
 longitudinal design is about, so an inner join would drop exactly the cases you want to
 describe.
+
+The suffix is the wave's name: `mood_wave1`, `mood_wave2` without `names`, `mood_baseline`
+with them. The platform's own wide file (*Cross-Wave Export*) puts the wave in front
+instead: `W1_mood`, `W2_mood`. To read code written for that file, rename once (with the
+default names):
+
+```python
+import re
+d = [{re.sub(r"^(.*)_wave(\d+)$", r"W\2_\1", k): v for k, v in row.items()} for row in d]
+```
 
 ## Simulations: play a study's AI interviews
 
@@ -244,7 +311,7 @@ fingerprint next to your result:
 
 ```python
 con.fingerprint()
-#> 318 rows, fetched 2026-09-23T09:32:29+00:00, digest 332f3d2a1fbfd880
+#> survey 42, 318 rows, fetched 2026-09-23T09:32:29+00:00, digest 332f3d2a1fbfd880
 ```
 
 or record what your result was computed from:
@@ -256,7 +323,7 @@ print(snap.citation())
 
 rows, intact = con.snapshot_responses(snap.id)
 if not intact:
-    print(f"{snap.missing_rows} responses have been deleted since.")
+    print(f"{rows.missing_rows} responses have been deleted since.")
 ```
 
 A snapshot records *which* responses belonged to the set, never a copy of them — so

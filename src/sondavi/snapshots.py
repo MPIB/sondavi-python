@@ -12,7 +12,7 @@ from typing import Any
 
 import warnings
 
-from .client import Connection, _with_real_dates
+from .client import Connection, Rows, _moment, _test_only, _with_real_dates
 
 __all__ = ["Snapshot"]
 
@@ -50,7 +50,9 @@ def _snapshot(self: Connection, survey_id: int, label: str | None = None,
               since: str | None = None, include_test: bool = False) -> Snapshot:
     # Only what was given: `"since": null` was refused by the platform with 422 until 10/2026, so a snapshot
     # without a date failed every time (found live, 29.10.2026).
-    fields = {"label": label, "since": since}
+    # `since` as responses() takes it: a datetime with its zone is that moment (pakete-2811-49: it raised a TypeError).
+    _test_only(include_test, "a snapshot of the test responses")
+    fields = {"label": label, "since": _moment(since)}
     body = self._request("POST", f"surveys/{survey_id}/snapshots",
                          body={**{k: v for k, v in fields.items() if v is not None},
                                "include_test": bool(include_test)})
@@ -79,9 +81,14 @@ def _snapshot_responses(self: Connection, snapshot_id: str,
     snapshot = meta["snapshot"]
     complete = bool(snapshot["complete"])
 
-    rows = body["data"]
+    rows = Rows(body["data"])
     if parse_dates:
-        rows = [_with_real_dates(row, meta.get("timezone")) for row in rows]
+        rows = Rows(_with_real_dates(row, meta.get("timezone")) for row in rows)
+    # As responses(): which answer is a ranking, for options() and unnest() (pakete-2811-01).
+    rows.types = self._types(snapshot["survey_id"]) if rows and snapshot.get("survey_id") else {}
+    # How many of the recorded responses are gone NOW (pakete-2811-18): `Snapshot.missing_rows` is the count when the
+    # snapshot was made, and the README's example printed "0 … deleted since" after a deletion.
+    rows.missing_rows = int(snapshot.get("missing_rows") or 0)
 
     # Three different things, which one message used to conflate. Responses can be gone;
     # the answers themselves can have changed; or this token simply reads fewer columns

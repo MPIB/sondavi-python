@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+import urllib.parse
 import warnings
 from datetime import datetime
 
@@ -77,6 +78,18 @@ print("\nListing and codebook")
 surveys = con.surveys()
 # Read from the recording, not written down: every re-recording creates a fresh study.
 SURVEY = surveys[0]["id"]
+
+# pakete-2811-02 (round 7, 30.11.2026): include_test=True gives the test responses INSTEAD of the real ones — the name reads
+# like "as well", and 153 test rows came where 15 real ones were meant. Said at the call.
+import warnings as _warnings
+from sondavi import OnlyTestResponses
+with _warnings.catch_warnings(record=True) as _said:
+    _warnings.simplefilter("always")
+    con.responses(SURVEY, include_test=True, max_rows=1)
+    con.responses(SURVEY, max_rows=1)
+ok("include_test=True says the rows are the test responses only",
+   [str(w.message) for w in _said if issubclass(w.category, OnlyTestResponses)] == ["include_test=True gives the test responses only, not the real ones."])
+ok("the warning points at the caller's line", all(w.filename == __file__ for w in _said if issubclass(w.category, OnlyTestResponses)))
 ok("the studies arrive", len(surveys) == 5 and isinstance(SURVEY, int))
 ok("with the privacy level", surveys[0]["privacy"] == "identified")
 
@@ -104,6 +117,15 @@ ok("the ungranted one is not", "ip_address" not in rows[0])
 ok("the platform's internal fields come under their own names",
    all(r["__locale"] == "default" for r in rows))
 ok("max_rows stops early", len(con.responses(SURVEY, max_rows=1)) == 1)
+# pakete-2811-09: a moment with a zone is sent with it (the platform reads it so since 28.11.2026); without one it is UTC.
+from datetime import datetime as _datetime, timezone as _timezone, date as _date
+from zoneinfo import ZoneInfo as _ZoneInfo
+from sondavi.client import _moment
+ok("since/changed_since: a datetime goes with its zone, one without a zone as UTC, a date as its day",
+   _moment(_datetime(2026, 11, 28, 1, 45, tzinfo=_ZoneInfo("Europe/Berlin"))) == "2026-11-28T01:45:00+01:00"
+   and _moment(_datetime(2026, 11, 28, 0, 45)) == "2026-11-28T00:45:00+00:00"
+   and _moment(_date(2026, 11, 28)) == "2026-11-28" and _moment("2026-11-28T00:45:00Z") == "2026-11-28T00:45:00Z")
+ok("changed_since is a parameter of responses()", len(con.responses(SURVEY, changed_since="2026-01-01T00:00:00Z")) == 3)
 ok("the fingerprint is kept", "digest" in (con.last_fingerprint or {}))
 
 print("\nIterating, for studies too large to hold at once")
@@ -124,6 +146,18 @@ snap = con.snapshot(SURVEY, label="Paper, figure 2")
 con._request = _plain_request
 # The platform refused `"since": null` with 422 until 10/2026 — every snapshot without a date failed (found live).
 ok("a snapshot without a date sends no since", sent and "since" not in sent[0] and sent[0]["label"] == "Paper, figure 2")
+# pakete-2811-49: snapshot(since=datetime) raised "Object of type datetime is not JSON serializable"; responses() took it.
+import datetime as _dt
+sent = []
+con._request = lambda method, path, **kw: (sent.append(kw.get("body")), _plain_request(method, path, **kw))[1]
+try:
+    con.snapshot(SURVEY, label="since a moment", since=_dt.datetime(2026, 11, 28, 1, 45, tzinfo=_dt.timezone(_dt.timedelta(hours=1))))
+    taken = True
+except TypeError:
+    taken = False
+con._request = _plain_request
+ok("a snapshot takes since= as responses() does: a datetime with its zone, sent as that moment",
+   taken and sent and sent[0].get("since") == "2026-11-28T01:45:00+01:00")
 ok("a snapshot is cited by a uuid", len(snap.id) == 36)
 ok("it records the size of the set", snap.recorded_rows == 3)
 ok("and is complete when nothing changed", snap.complete)
@@ -138,6 +172,8 @@ ok("and reports the set as intact", intact is True)
 gone, still_intact = con.snapshot_responses(ERASED)
 ok("a deleted response shrinks the replay", len(gone) == 2)
 ok("and the set is no longer reported as intact", still_intact is False)
+# pakete-2811-18: the README printed snap.missing_rows, the count when the snapshot was made — "0 … deleted since".
+ok("the replay says how many are gone now", gone.missing_rows == 1 and replayed.missing_rows == 0)
 
 # A token reading fewer columns than the snapshot was recorded with. `matches_recorded`
 # is null in that case and `bool(None)` would report a deletion that never happened —
@@ -151,6 +187,20 @@ ok("recorded snapshots can be listed", len(con.snapshots()) >= 1)
 print("\nThe fingerprint")
 line = con.fingerprint()
 ok("a line for the paper", "rows, fetched" in line and "digest" in line)
+ok("naming the study it was fetched from", line.startswith(f"survey {SURVEY},"))
+# pakete-2811-35: the digest and the number of rows were the first page's.
+import hashlib as _hashlib
+page1 = json.loads((Path(__file__).parent / "fixtures" / "responses_page1.json").read_text(encoding="utf-8"))
+chain1 = _hashlib.sha256((_hashlib.sha256(b"").hexdigest() + json.dumps(page1["data"], sort_keys=True)).encode()).hexdigest()
+con.responses(SURVEY, page_size=100)
+ok("the fingerprint counts every row of the walk, not the first page's", con.last_fingerprint["rows"] == 3)
+walked = dict(con.last_fingerprint)
+page2 = con._request("GET", f"surveys/{SURVEY}/responses", {"per_page": 100, "cursor": page1["meta"]["next_cursor"]})
+ok("... and its digest covers the rows of every page, carried from the first",
+   walked["digest"] == _hashlib.sha256((chain1 + json.dumps(page2["data"], sort_keys=True)).encode()).hexdigest())
+con.responses(SURVEY, max_rows=2, page_size=100)
+ok("max_rows asks for no more rows than it keeps, so the digest names exactly those",
+   con.last_fingerprint["rows"] == 2 and con.last_fingerprint["digest"] == chain1)
 
 print("\nNested answers")
 flat = unnest(rows)[0]
@@ -170,6 +220,40 @@ ok("the internal fields pass through untouched", flat["__locale"] == "default")
 # Raw is raw: the R package always kept these, this one dropped them.
 kept = unnest([{"q": {"row": {"col": 1}, "__note": "x"}}])[0]
 ok("a nested field starting with __ is kept", kept.get("q.__note") == "x" and kept.get("q.row.col") == 1)
+# What the person was shown is the platform's record, not an answer: one field, as in the JSON file.
+shown = {"v": 1, "q": ["q"], "rows": {"q": ["row"]}, "copies": {}, "unknown": []}
+record = unnest([{"q": {"row": {"col": 1}}, "__shown": shown}])[0]
+ok("__shown stays one field", record.get("__shown") == shown and not any(k.startswith("__shown.") for k in record))
+ok("named, it is spread all the same", "__shown.v" in unnest([{"__shown": shown}], columns=["__shown"], options=False)[0])
+# Its lists are names, no ticked options: no 0/1 fields and no warning about a missing codebook.
+with warnings.catch_warnings(record=True) as _caught:
+    warnings.simplefilter("always")
+    spread_shown = unnest([{"__shown": shown}], columns=["__shown"])[0]
+# The README's way of telling "shown, left blank" (gesamt-0112-32), word for word.
+from collections import Counter as _Counter
+_readme_rows = [{"mood": None, "__shown": {"v": 1, "q": ["mood"]}}, {"mood": None, "__shown": {"v": 1, "q": ["other"]}},
+                {"mood": None}, {"mood": 3, "__shown": {"v": 1, "q": ["mood", "x"]}}]
+def was_shown(row, name):
+    record = row.get("__shown")
+    return None if record is None else name in record.get("q", [])
+_readme_counts = _Counter((was_shown(r, "mood"), r.get("mood") in (None, "")) for r in _readme_rows)
+ok("the README's recipe tells shown and blank, not shown, and not recorded apart",
+   _readme_counts == _Counter({(True, True): 1, (False, True): 1, (None, True): 1, (True, False): 1}))
+ok("spread, its lists get no option fields and no warning",
+   spread_shown.get("__shown.q") == ["q"] and not any(k.startswith("__shown.q.") for k in spread_shown) and not _caught)
+try:
+    import pandas as _pd
+    framed = unnest(_pd.DataFrame([{"q": {"row": {"col": 1}}, "__shown": shown}]))
+    ok("in a frame __shown stays one column", "__shown" in framed.columns and "q.row.col" in framed.columns
+       and not any(str(c).startswith("__shown.") for c in framed.columns))
+    with warnings.catch_warnings(record=True) as _caught_frame:
+        warnings.simplefilter("always")
+        framed_spread = unnest(_pd.DataFrame([{"__shown": shown}]), columns=["__shown"])
+    ok("in a frame, spread, its lists get no option columns and no warning",
+       "__shown.q" in framed_spread.columns and not any(str(c).startswith("__shown.q.") for c in framed_spread.columns)
+       and not _caught_frame)
+except ImportError:
+    pass
 # Empty rows and entries: a dynamic matrix nobody touched arrives as [{}, {}] (SurveyJS 3.2.4), a dynamic panel
 # always kept its empty entries. They hold no answer and get no field, as in the R package.
 empty = unnest([{"md": [{}, {}, {}], "pd": [{}, {}]}, {"md": [{}, {"a": "x"}, {}], "pd": [{"x": "y"}, {}]}])
@@ -203,6 +287,45 @@ ok("the package builds exactly the export's reversed fields",
 ok('with the export\'s values, row by row ("dk" empty in both)', all(
     (None if row[k] in ("", None) else float(row[k])) == built[row["response_id"]].get(k)
     for row in exported for k in export_copies))
+
+print("\nUploaded files, as the export writes them")
+# pakete-2811-03: unnest spread a File Upload answer by position (drawing.0.name … drawing.0.content), while the
+# export writes the question's own column (each file named) and drawing.name/.type/.size.
+file_parts = ("drawing", "drawing.name", "drawing.type", "drawing.size")
+by_id = {row["response_id"]: row for row in unnest(replayed)}
+ok("the export's four columns, none by position", all(not k.startswith("drawing.0") for row in by_id.values() for k in row)
+   and all(set(file_parts) <= set(by_id[row["response_id"]]) for row in exported if row["drawing"]))
+def file_cell(value):
+    return None if value in (None, "") else str(value)
+
+
+ok("with the export's values, row by row (several files joined, the sizes added)", all(
+    file_cell(by_id[row["response_id"]].get(k)) == file_cell(row[k]) for row in exported for k in file_parts))
+# A list the platform keeps about the link (meta_url_params_from_default) is one value, as in the export file —
+# not an option field each (pakete-2811-21).
+meta = unnest([{"meta_url_params_from_default": ["welle", "gruppe"], "q": {"a": 1}}])[0]
+ok("a list in a meta_ field stays one value, written as the export writes it",
+   meta.get("meta_url_params_from_default") == "welle; gruppe" and not any(k.startswith("meta_url_params_from_default.") for k in meta))
+
+print("\nThe columns the codebook names, answered or not")
+# pakete-2811-29: the export has every column the codebook names (ratings.clarity.note, empty while nobody wrote
+# one); unnest made a field only of what an answer held — a script that ran today stopped tomorrow.
+fixed_cb = [{"name": "ratings.speed.score", "type": "numeric", "parent": "ratings"},
+            {"name": "ratings.clarity.score", "type": "numeric", "parent": "ratings"},
+            {"name": "ratings.clarity.note", "type": "string", "parent": "ratings"}, {"name": "age", "type": "numeric"}]
+few = unnest([{"ratings": {"speed": {"score": 4}}, "age": 30}, {"age": 31}], codebook=fixed_cb)
+ok("every field the codebook names for a question, in its order, empty where nothing was answered",
+   [k for k in few[0] if k.startswith("ratings.")] == ["ratings.speed.score", "ratings.clarity.score", "ratings.clarity.note"]
+   and few[0]["ratings.clarity.note"] is None and few[1].get("ratings.speed.score", "absent") is None)
+ok("no field of the question's own name is left", "ratings" not in few[0] and "ratings" not in few[1])
+try:
+    import pandas as pd
+    fdf = unnest(pd.DataFrame({"ratings": [{"speed": {"score": 4}}, None], "age": [30, 31]}), codebook=fixed_cb)
+    ok("in a frame too: the codebook's columns, in its order",
+       [c for c in fdf.columns if c.startswith("ratings.")] == ["ratings.speed.score", "ratings.clarity.score", "ratings.clarity.note"]
+       and fdf["ratings.clarity.note"].isna().all())
+except ImportError:
+    print("  (frame skipped: no pandas)")
 
 print("\nScale scores")
 scale_items = ["b5.calm", "b5.worry"]
@@ -342,6 +465,17 @@ ok("a flow interview's messages say in which stage the interviewer was", [r["sta
 ok("an interview without messages contributes no rows", {r["response_id"] for r in oc} == {1})
 ok("rows without respondent_id give none", "respondent_id" not in oc[0])
 ok("a study without interview questions gives an empty table", conversations(rows) == [])
+# pakete-2811-32: pd.DataFrame([]) has no columns, and the README's `c[c.role == "respondent"]` raised AttributeError.
+try:
+    import pandas as _pd  # noqa: F401
+    none_said = conversations(rows, frame=True)
+    no_marks = markings([{k: v for k, v in r.items() if k not in ("map", "visits")} for r in rows], frame=True)
+    ok("frame=True gives an empty table with its columns",
+       len(none_said) == 0 and "role" in none_said.columns and len(no_marks) == 0 and "question" in no_marks.columns
+       and len(none_said[none_said.role == "respondent"]) == 0)
+    ok("and the rows as a frame when there are some", len(markings(rows, frame=True)) == len(markings(rows)))
+except ImportError:
+    print("  (frame=True skipped: no pandas)")
 
 print("\nScreened out, and a bot check as a question")
 # The fourth study screens people under 18 out and asks a bot check on its second page
@@ -379,6 +513,10 @@ except (ImportError, RuntimeError) as err:
 print("\nJoining waves")
 waves = con.waves([s["id"] for s in surveys[:2]], names=["w1", "w2"])
 ok("one row per person seen in any wave", len(waves) == 3)
+# pakete-2811-15: the line named only the wave fetched last, and no study.
+joined_line = con.fingerprint()
+ok("the fingerprint of joined waves names every study",
+   all(f"survey {s['id']}," in joined_line for s in surveys[:2]) and joined_line.count("digest") == 2)
 ok("the fields carry their wave", all("mood_w1" in w for w in waves))
 ok("the join key is not suffixed", all("respondent_id" in w for w in waves))
 # The point of the full outer join: attrition is usually the thing being studied, so the
@@ -409,6 +547,32 @@ finally:
     con.responses = _real
 ok("a value one wave gave is not lost to another's gap",
    joined == [{"respondent_id": "PNL-1", "panel_first_name": "Eva", "mood_wave1": "1", "panel_patient_code": "K-101", "mood_wave2": "2"}])
+# pakete-2811-43: responses without a key are rows of their own, joined to no one — they were gathered under None.
+_rows = {1: ([{"respondent_id": "PNL-1", "mood": "1"}, {"respondent_id": None, "mood": "a"}, {"respondent_id": None, "mood": "b"}], []),
+         2: ([{"respondent_id": "PNL-1", "mood": "2"}, {"respondent_id": None, "mood": "c"}], [])}
+con.responses = _fake
+try:
+    keyless = con.waves([1, 2])
+finally:
+    con.responses = _real
+ok("every response without a key is a row of its own, joined to no one",
+   len(keyless) == 4 and sum(1 for w in keyless if w["respondent_id"] is None) == 3
+   and not any(w["respondent_id"] is None and "mood_wave1" in w and "mood_wave2" in w for w in keyless))
+# pakete-2811-13: a wave just started, without responses, joins nobody (R stopped there; now both agree).
+_rows = {1: ([{"respondent_id": "PNL-1", "mood": "1"}], []), 2: ([], [])}
+con.responses = _fake
+_real_codebook = con.codebook
+con.codebook = lambda survey_id: [{"name": "respondent_id"}, {"name": "mood"}] if survey_id == 2 else []
+try:
+    started = con.waves([1, 2])
+finally:
+    con.responses = _real
+    con.codebook = _real_codebook
+# pakete-2811-47: and its columns are there, empty, as in R and as frame() of a study without responses — a script
+# written for the second wave runs before it starts (df["mood_wave2"] was a KeyError).
+ok("a wave without responses yet keeps everyone of the others, its columns there and empty",
+   started == [{"respondent_id": "PNL-1", "mood_wave1": "1", "response_id_wave2": None, "response_status_wave2": None,
+                "completed_at_wave2": None, "started_at_wave2": None, "mood_wave2": None}])
 fails_with("one study is not a series", "at least two",
            lambda: con.waves([surveys[0]["id"]]))
 
@@ -478,6 +642,10 @@ print("\nPandas")
 try:
     df = con.frame(SURVEY)
     ok("the frame has one row per response", len(df) == 3)
+    # pakete-2811-14: before the first response a frame without a single column — df["mood"] was a KeyError.
+    empty = con.frame(987654321)
+    ok("a study without responses gives 0 rows with the codebook's columns",
+       len(empty) == 0 and "mood" in empty.columns and list(empty.columns[:2]) == ["response_id", "response_status"])
     ok("a categorical question becomes a Categorical", str(df["mood"].dtype) == "category")
     ok("with the real labels", list(df["mood"].cat.categories) == ["Bad", "Neutral", "Good"])
     ok("and the first answer reads as its label", df["mood"].iloc[0] == "Good")
@@ -655,6 +823,90 @@ ok("names= picks the questions",
    [k for k in options(ty, ["rank"], codebook=ty_cb)[0] if k.startswith("rank.")] == ["rank.family", "rank.friends", "rank.school"])
 fails_with("a field that is no list of options is refused", "satisfied", lambda: options(ty, ["satisfied"], codebook=ty_cb))
 
+# pakete-2811-01: the README's `unnest(rows)` gave every option of a ranking the place 1, as if ticked.
+import warnings as _warnings
+rank_places = [r.get("rank.family") for r in options(ty, codebook=ty_cb)]
+ok("rows from responses() know their question types: a ranking's places without passing the codebook",
+   [r.get("rank.family") for r in unnest(ty)] == rank_places and [r.get("rank.family") for r in options(ty)] == rank_places
+   and rank_places == [2, 3, None] and [r.get("rank.school") for r in unnest(ty)][:2] == [3, 1])
+with _warnings.catch_warnings(record=True) as caught:
+    _warnings.simplefilter("always")
+    options([dict(r) for r in ty], ["rank"])
+ok("rows without them say that a ranking cannot be told from ticked options",
+   any("ranking" in str(w.message) and "codebook" in str(w.message) for w in caught))
+# pakete-2811-46: the warning named "meta_url_params_from_default" — the URL parameters the page filled in, no question.
+from sondavi.client import Rows as _Rows  # noqa: E402
+with_meta = _Rows([{**r, "meta_url_params_from_default": ["src", "lang"]} for r in ty])
+with_meta.types = dict(ty.types)
+with _warnings.catch_warnings(record=True) as caught:
+    _warnings.simplefilter("always")
+    spread = options(with_meta)
+ok("a field the platform adds (meta_…) is no question: neither spread nor warned about",
+   not caught and not any(k.startswith("meta_url_params_from_default.") for r in spread for k in r)
+   and [r.get("rank.family") for r in spread] == rank_places)
+
+# pakete-2811-50: the README's `[r for r in rows if …] + fresh` gave a plain list without the question types, and unnest()
+# set every place of a ranking to 1 again.
+from sondavi.client import Rows  # noqa: E402
+# pakete-2811-52: a copy kept up to date never heard of a response deleted since (SPECS §66.5a).
+gone = con.deleted(SURVEY, since=datetime(2026, 1, 1))
+ok("deleted(): the response erased in the recording, with when it went and how long the platform remembers it",
+   len(gone) == 1 and isinstance(gone[0]["deleted_at"], datetime) and gone[0]["deleted_at"].tzinfo is not None
+   and con.last_kept_days == 730)
+import urllib.request  # noqa: E402
+_asked = urllib.request.Request(f"{BASE}/__last_deleted_query", headers={"Authorization": f"Bearer {TOKEN}"})
+asked = json.loads(urllib.request.urlopen(_asked).read().decode())
+ok("... asked since the moment given", "2026-01-01" in urllib.parse.unquote(asked.get("since", "")))
+before = con.responses(SURVEY)
+ids = {r["response_id"] for r in gone}
+fresh_rows = []
+kept = [r for r in before if r["response_id"] not in ({r["response_id"] for r in fresh_rows} | ids)] + fresh_rows
+ok("the README's recipe: the rows you had lose it, the others stay",
+   bool(ids & {r["response_id"] for r in before}) and {r["response_id"] for r in kept} == {r["response_id"] for r in before} - ids)
+fails_with("an older platform without the question is named", "0.140", lambda: con.deleted(surveys[1]["id"]))
+
+fresh = con.responses(TYPES, changed_since="2026-01-01T00:00:00Z", max_rows=1)
+fresh_ids = {r["response_id"] for r in fresh}
+updated = [r for r in ty if r["response_id"] not in fresh_ids] + fresh
+with _warnings.catch_warnings(record=True) as caught:
+    _warnings.simplefilter("always")
+    updated_places = sorted(r.get("rank.family") or 0 for r in unnest(updated))
+ok("the README's way of bringing rows up to date keeps the question types: a ranking keeps its places",
+   isinstance(updated, Rows) and updated.types == ty.types and len(updated) == len(ty)
+   and updated_places == sorted(p or 0 for p in rank_places) and not any("ranking" in str(w.message) for w in caught))
+ok("rows + rows too", isinstance(fresh + ty, Rows) and (fresh + ty).types == ty.types)
+# pakete-2811-53: a run that found nothing new — fresh rows without types, and the recipe's result lost them.
+nothing_new = con.responses(TYPES, max_rows=0)
+recipe = [r for r in ty if r["response_id"] not in {r["response_id"] for r in nothing_new}] + nothing_new
+ok("nothing new: the rows still know their question types, a ranking keeps its places",
+   len(nothing_new) == 0 and nothing_new.types == ty.types and isinstance(recipe, Rows) and recipe.types == ty.types
+   and sorted(r.get("rank.family") or 0 for r in unnest(recipe)) == sorted(p or 0 for p in rank_places))
+
+# pakete-2811-57 (round 8): the README's first recipe — keep the complete ones, then unnest() — gave a plain list without
+# the question types, and every place of a ranking was 1 again. Each row knows them now, so a filtered list does too.
+done = [r for r in ty if r["response_status"] == "complete"]
+expected_places = [r.get("rank.family") for r in options(ty, codebook=ty_cb) if r["response_status"] == "complete"]
+with _warnings.catch_warnings(record=True) as caught:
+    _warnings.simplefilter("always")
+    done_places = [r.get("rank.family") for r in unnest(done)]
+ok("the README's filter keeps the question types: a ranking keeps its places, without a warning",
+   len(done) > 0 and done_places == expected_places and not any("ranking" in str(w.message) for w in caught))
+ok("... also after unnest(): a filtered list of its rows still knows them",
+   [r.get("rank.family") for r in options([r for r in unnest(ty, options=False)])] == rank_places)
+with _warnings.catch_warnings(record=True) as caught:
+    _warnings.simplefilter("always")
+    unnest([dict(r) for r in ty])
+here = Path(__file__).resolve()
+ok("the warning names the line of the call, not one of the package's",
+   any(Path(w.filename).resolve() == here for w in caught))
+
+# pakete-2811-55 (round 8): after fetching only the changes, fingerprint() named that fetch — 0 rows — while the rows held
+# were the README's update of the earlier ones. As in R (sondavi_update()), it refuses and says how to get a line to cite.
+con.responses(TYPES, changed_since="2026-01-01T00:00:00Z", max_rows=1)
+fails_with("after a fetch of the changes only, fingerprint() refuses", "fetch them again", lambda: con.fingerprint())
+con.responses(TYPES)
+ok("a whole fetch afterwards gives the line again", f"survey {TYPES}" in con.fingerprint())
+
 tf = unnest(ty, codebook=ty_cb)
 ok("unnest() keeps a multiple choice whole and adds the option fields",
    tf[0]["devices"] == ["phone", "other"] and all(same_as_export([r.get(f) for r in tf], f) for f in option_fields)
@@ -679,13 +931,18 @@ ok('method="sum" by hand gives the same as the subscale\'s score', scale(tf, ["s
 ok("a sum over fewer items when fewer are asked for", scale(tf, ["sdq.e1", "sdq.e2"], codebook=ty_cb, min_items=1, method="sum") == [3, 1, None])
 ok("the score's minimum can be lowered on purpose", scale(tf, codebook=ty_cb, score="sdq_emo", min_items=1) == [3, 1, None])
 ok("a row of the score nobody answered (b in the second child) is simply unanswered, not an error",
-   scale(tf, codebook=ty_cb, score="child.1.k_score") == [2, None, None] and not any("child.1.k.b" in r for r in tf))
+   scale(tf, codebook=ty_cb, score="child.1.k_score") == [2, None, None]
+   # The field is there and empty, as in the export (pakete-2811-29: it used to be missing).
+   and all(r.get("child.1.k.b", "absent") is None for r in tf) and same_as_export([r.get("child.1.k.b") for r in tf], "child.1.k.b"))
 fails_with("an unknown method is refused", "median", lambda: scale(tf, ["sdq.e1"], codebook=ty_cb, method="median"))
 fails_with("a variable that is no scale score says so", "no scale score", lambda: scale(tf, codebook=ty_cb, score="satisfied"))
 older = [{k: v for k, v in var.items() if k != "scale_score"} for var in ty_cb]
 fails_with("an older platform without the rule: a plain message naming the way by hand", "name the items and the method",
            lambda: scale(tf, codebook=older, score="sdq_emo"))
 fails_with("neither items nor score: a plain message", "Name the items", lambda: scale(tf, codebook=ty_cb))
+# pakete-2811-17: on rows not unnested every score was None, without a word.
+fails_with("score= on rows not unnested says to unnest them", "unnest", lambda: scale(ty, codebook=ty_cb, score="sdq_emo"))
+fails_with("... in a loop too", "unnest", lambda: scale(ty, codebook=ty_cb, score="child.1.k_score"))
 
 try:
     import pandas  # noqa: F401
@@ -695,8 +952,37 @@ try:
        all(same_as_export(list(tflat[f]), f) for f in option_fields) and str(tflat["devices.phone"].dtype) == "Int64")
     ok("pandas: score= reads the codebook the frame carries",
        same_as_export(list(scale(tflat, score="sdq_total")), "sdq_total") and same_as_export(list(scale(tflat, score="child.1.k_score")), "child.1.k_score"))
+    fails_with("pandas: score= on a frame not unnested says to unnest it", "unnest", lambda: scale(tdf, score="sdq_total"))
 except ImportError:
     print("  (pandas not installed — the frame checks are skipped)")
+
+# gesamt3-0112-13: Kurdish came in after a parent had answered; sprachen.ku was 0, "not chosen", for them.
+_off_cb = [{"name": "sprachen", "type": "categorical", "surveyjs_type": "checkbox", "value_labels": [
+    {"value": "de", "text": "German"},
+    {"value": "ku", "text": "Kurdish", "offered": [{"from": "2026-12-01T23:31:55Z", "until": None}]},
+    {"value": "en", "text": "English", "offered": [{"from": None, "until": "2026-12-01T23:56:13Z"}]}]}]
+_off_rows = [{"started_at": "2026-12-01T22:48:01Z", "sprachen": ["de", "en"]},
+             {"started_at": datetime(2026, 12, 1, 23, 40, tzinfo=_timezone.utc), "sprachen": ["ku"]},
+             {"started_at": "2026-12-02 00:10:00", "sprachen": ["de"]},
+             {"started_at": None, "sprachen": ["de"]}]
+_off = options(_off_rows, codebook=_off_cb)
+ok("an option added after a response began is None for it, not 0", [r["sprachen.ku"] for r in _off][:3] == [None, 1, 0])
+ok("an option taken out is None for a response begun after", [r["sprachen.en"] for r in _off][:3] == [1, 0, None])
+ok("without a start time the old rule (0)", _off[3]["sprachen.ku"] == 0)
+ok("an option offered throughout is as before", [r["sprachen.de"] for r in _off] == [1, 0, 1, 1])
+
+# pakete-2811-59 (round 9): the help of fingerprint() ended with an ID of our own test rounds. What a researcher reads with
+# help() names no such ID: the docstrings of every public name of the package, and of the client's public methods.
+import inspect as _inspect  # noqa: E402
+import re as _re  # noqa: E402
+import sondavi as _pkg  # noqa: E402
+import sondavi.client as _client  # noqa: E402
+
+_internal_id = _re.compile(r"\b(?:[a-z]+-\d{4}-\d+|E-\d+)\b")
+_public = [(f"sondavi.{n}", o) for m in (_pkg, _client) for n, o in vars(m).items() if not n.startswith("_") and getattr(o, "__module__", "").startswith("sondavi")]
+_public += [(f"Client.{n}", o) for n, o in vars(type(con)).items() if not n.startswith("_") and callable(o)]
+_named = sorted({name for name, obj in _public if _internal_id.search(_inspect.getdoc(obj) or "")})
+ok("no help a researcher reads names an ID of our test rounds: " + (", ".join(_named) or "none"), not _named)
 
 print(f"\n{checks - failures}/{checks} checks passed")
 sys.exit(1 if failures else 0)

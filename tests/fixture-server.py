@@ -10,6 +10,7 @@ a 429 with Retry-After — which is the one thing a hand-written client gets wro
 
     python3 tests/fixture-server.py [port]
 """
+import hashlib
 import json
 import os
 import re
@@ -43,6 +44,9 @@ STUDY_FILES = {
     SURVEYS[3]: ('codebook_screening.json', 'responses_screening.json'),
     SURVEYS[4]: ('codebook_types.json', 'responses_types.json'),
 }
+
+# A study that has no response yet (pakete-2811-14): no recording of its own, an id no recording uses.
+EMPTY_ID = '987654321'
 
 # Two further snapshot ids, each standing for a state the same recorded set can be in.
 # A SECOND id rather than a query parameter: a client builds the path from the id alone,
@@ -190,10 +194,24 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             return self.send_json(load('snapshot.json'))
 
+        # The responses deleted since (SPECS §66.5a), recorded for the first study after the erasure.
+        if path == f'/api/v1/surveys/{SURVEY_ID}/deleted':
+            state['last_deleted_query'] = query
+            return self.send_json(load('deleted.json'))
+        if path == '/__last_deleted_query':
+            return self.send_json(state.get('last_deleted_query') or {})
+
         # The uploaded files (SPECS §87.3), recorded for the first study.
         if path == f'/api/v1/surveys/{SURVEY_ID}/files':
             plain = self.headers.get('Authorization') == f'Bearer {TOKEN_PLAIN}'
             return self.send_file('files_plain.zip' if plain else 'files.zip')
+
+        # A study before its first response (pakete-2811-14): the first study's codebook, no rows.
+        if path == f'/api/v1/surveys/{EMPTY_ID}/codebook':
+            return self.send_json(load('codebook.json'))
+        if path == f'/api/v1/surveys/{EMPTY_ID}/responses':
+            meta = load('responses_page1.json')['meta']
+            return self.send_json({'data': [], 'meta': dict(meta, count=0, remaining=0, next_cursor=None)})
 
         m = re.match(r'^/api/v1/surveys/([0-9]+)/codebook$', path)
         if m and m.group(1) in STUDY_FILES:
@@ -219,6 +237,11 @@ class Handler(BaseHTTPRequestHandler):
                     page['data'][0].pop(skipped, None)
             elif 'cursor' in query:
                 page = {'data': [], 'meta': dict(page['meta'], count=0, remaining=0, next_cursor=None)}
+            # The digest of the whole walk (pakete-2811-35), carried by the client from page to page. A stand-in for the
+            # platform's rule (tested there): what matters here is that the client passes it on and reports the last.
+            start = query.get('chain_from') or hashlib.sha256(b'').hexdigest()
+            chain = hashlib.sha256((start + json.dumps(page['data'], sort_keys=True)).encode()).hexdigest()
+            page = dict(page, meta=dict(page['meta'], fingerprint=dict(page['meta'].get('fingerprint') or {}, chain=chain)))
             return self.send_json(page)
 
         return self.send_json({'message': 'Not found.'}, 404)
