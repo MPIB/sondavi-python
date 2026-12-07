@@ -12,8 +12,10 @@ entered without having to trust whoever hands the file over.
     if not result:
         ...                       # result.status says why
 
-This is format version 1, checked exactly as the platform's own /verify page checks it: the same
-statuses, in the same order, with the same messages.
+These are format versions 1 and 2, checked exactly as the platform's own /verify page checks them:
+the same statuses, in the same order, with the same messages. Version 2 is version 1 plus the
+cells the research team corrected after a participant had sent the response; the platform issues
+it only for a file that holds such a cell.
 
 How it works, in short: every cell has a salted hash (its "leaf"); the certificate's signed
 manifest holds one sum over the leaves of every column and one over the leaves of every row. A
@@ -59,7 +61,9 @@ DEFAULT_TRUST = ("https://sondavi.io",)
 
 _TYPE = "sondavi-certificate"
 _MANIFEST_TYPE = "sondavi-certificate-manifest"
-_VERSION = 1
+_VERSIONS = (1, 2)
+# Version 2: the manifest names the cells the research team corrected after the response was sent.
+_VERSION_CORRECTED = 2
 _SALT_BYTES = 16
 _SEED_BYTES = 32
 _LEAF_BYTES = 32
@@ -76,6 +80,7 @@ _NOT_A_CERTIFICATE = "This is not a certificate of a supported version."
 _NO_MANIFEST = "The certificate does not contain a readable manifest."
 _NOT_WELL_FORMED = "The data file is not a well-formed CSV file."
 _UNREADABLE_RECORD = "The certificate's record could not be read."
+_UNREADABLE_CORRECTIONS = "The certificate's list of corrected cells cannot be read."
 _NOT_THE_FILE = ("This is not the file that was certified: its fingerprint differs. "
                  "Any change counts, even saving it again.")
 
@@ -321,7 +326,9 @@ class Verification:
     * ``"valid"`` - every certified cell is what it was when the certificate was issued.
 
     `modified_cells` are ``{"row": ..., "column": ...}``, the row counted as the file's data
-    rows from 1 (the header not counted). When cells differ in more than one row AND more
+    rows from 1 (the header not counted). `corrected_cells` (format version 2) are the cells,
+    counted the same way, that the research team corrected after the participant had sent the
+    response: what the platform stored, but not what the participant entered. When cells differ in more than one row AND more
     than one column, `suspect` is True: the certificate holds one sum per row and one per
     column, not one per cell, so the listed cells are every crossing of a changed row and a
     changed column - each a candidate, not each changed.
@@ -346,6 +353,7 @@ class Verification:
     removed_rows: int = 0
     added_columns: list[str] = field(default_factory=list)
     modified_cells: list[dict] = field(default_factory=list)
+    corrected_cells: list[dict] = field(default_factory=list)
     suspect: bool = False
     problems: list[str] = field(default_factory=list)
 
@@ -391,8 +399,8 @@ class Verification:
         `missing` (count, by_status, by_group, group_unknown), `columns_checked`,
         `columns_not_in_file`, `columns_own`, `columns_derived` (computed, not compared),
         `browser_reported`, `offline_synced`, `written_differently` (column: cells),
-        `compared_as`, `row_order`, `matched_by` and, for a file certified from an earlier
-        certificate, `derived_from`.
+        `compared_as`, `row_order`, `matched_by`, for a file certified from an earlier
+        certificate `derived_from`, and in format version 2 `corrected`.
         """
         return _whole_file_basis(self.manifest)
 
@@ -510,10 +518,10 @@ class Verification:
         self._origin(line)
         if isinstance(rows, int) and isinstance(columns, list):
             line("Certified", f"{len(self.column_groups()['certified'])} columns x {rows - self.removed_rows} rows, "
-                              f"every value as participants entered it")
+                              f"every value as the platform stored it")
         self._columns(line, whole_file=False)
         line("Removed rows", self.removed_rows)
-        return self._lines("Valid: every certified cell matches.", pairs)
+        return self._lines("Valid: every certified cell matches.", pairs) + self._corrected()
 
     def _valid_file(self) -> str:
         basis = self.basis or {}
@@ -544,7 +552,7 @@ class Verification:
                             f"responses of this survey")
         line("Left out", _left_out_words(self.removed_rows, missing))
         line("Certified", f"{len(self.column_groups()['certified'])} columns, every value compared with what "
-                          f"participants entered")
+                          f"the platform stored")
         self._columns(line, whole_file=True)
         differently = basis.get("written_differently")
         differently = differently if isinstance(differently, dict) else {}
@@ -552,12 +560,13 @@ class Verification:
              (", ".join(f"{name} ({n} {'cell' if n == 1 else 'cells'})" for name, n in differently.items())
               + " - the same value in another notation") if differently else "none")
         line("Row order", basis.get("row_order"))
-        return self._lines("Valid: this is the file that was certified, unchanged to the last byte.", pairs)
+        return (self._lines("Valid: this is the file that was certified, unchanged to the last byte.", pairs)
+                + self._corrected())
 
     def _modified(self) -> str:
         cells = self.modified_cells
         if not cells:
-            return "Modified: " + (" ".join(self.problems) or "the certificate's record was altered.")
+            return "Modified: " + (" ".join(self.problems) or "the certificate's record was altered.") + self._corrected()
         if self.suspect:
             rows = len({c["row"] for c in cells})
             columns = len({c["column"] for c in cells})
@@ -571,7 +580,19 @@ class Verification:
         lines += [f"  row {c['row']}, column {c['column']}" for c in cells]
         lines += self.problems
         lines.append("(Rows are the file's data rows, counted from 1 below the header.)")
-        return "\n".join(lines)
+        return "\n".join(lines) + self._corrected()
+
+    def _corrected(self) -> str:
+        """The cells the research team corrected (format version 2), as lines after the rest - or nothing."""
+        cells = self.corrected_cells
+        if not cells:
+            return ""
+        lines = [f"Corrected by the research team after the response was sent ({len(cells)} "
+                 f"{'cell' if len(cells) == 1 else 'cells'}; stored, but not what the participant entered):"]
+        lines += [f"  row {c['row']}, column {c['column']}" for c in cells[:20]]
+        if len(cells) > 20:
+            lines.append(f"  ... and {len(cells) - 20} more (see .corrected_cells)")
+        return "\n" + "\n".join(lines)
 
 
 def _read_as(fmt: Any) -> str:
@@ -662,7 +683,7 @@ def _result(status: str, manifest: dict | None = None, problems: list[str] | Non
 
 def verify(data: PathLike, certificate: PathLike | dict, trust: Iterable[str] | str = DEFAULT_TRUST,
            keys: PathLike | dict | None = None) -> Verification:
-    """Check a certified dataset: is every certified cell what participants entered?
+    """Check a certified dataset: is every certified cell what the platform stored?
 
     `data` is the CSV file and `certificate` its `.certificate.json`, both as paths. The
     file, not a DataFrame: reading it into pandas has already converted the cells - "007"
@@ -713,14 +734,15 @@ def _verify(data: PathLike, certificate: PathLike | dict, trust: Iterable[str] |
         cert = None
 
     if (not isinstance(cert, dict) or cert.get("type") != _TYPE
-            or type(cert.get("version")) is not int or cert.get("version") != _VERSION
+            or type(cert.get("version")) is not int or cert.get("version") not in _VERSIONS
             or not isinstance(cert.get("manifest"), str) or not isinstance(cert.get("signature"), str)):
         return _result("malformed", problems=[_NOT_A_CERTIFICATE]), cert, None, None
     try:
         manifest = json.loads(cert["manifest"])
     except ValueError:
         manifest = None
-    if not isinstance(manifest, dict) or manifest.get("type") != _MANIFEST_TYPE:
+    if (not isinstance(manifest, dict) or manifest.get("type") != _MANIFEST_TYPE
+            or type(manifest.get("version")) is not int or manifest.get("version") != cert["version"]):
         return _result("malformed", problems=[_NO_MANIFEST]), cert, None, None
     # A certified file has no cell record - its bytes are what was signed - so only a
     # certificate of cells must carry one.
@@ -787,8 +809,26 @@ def _compare_whole_file(manifest: dict, data: PathLike) -> Verification:
         removed_rows = int(count or 0)
     except (TypeError, ValueError):
         removed_rows = 0
+    corrected = _corrected_of(manifest, basis.get("corrected"))
+    if corrected is None:
+        return _result("unverifiable", manifest, [_UNREADABLE_CORRECTIONS])
+    # A certified file names rows of the file itself, from 1.
     return _result("valid", manifest, removed_columns=_names(basis.get("columns_not_in_file")),
-                   removed_rows=removed_rows, added_columns=_names(basis.get("columns_own")))
+                   removed_rows=removed_rows, added_columns=_names(basis.get("columns_own")),
+                   corrected_cells=[{"row": c["row"], "column": c["column"]} for c in corrected])
+
+
+def _corrected_of(manifest: dict, items: Any) -> list[dict] | None:
+    """The cells a manifest of version 2 names as corrected: [] for version 1, None when unreadable."""
+    if manifest.get("version") != _VERSION_CORRECTED:
+        return []
+    if not isinstance(items, list) or not items:
+        return None
+    for item in items:
+        if (not isinstance(item, dict) or type(item.get("row")) is not int or item["row"] < 0
+                or not isinstance(item.get("column"), str)):
+            return None
+    return items
 
 
 def _names(value: Any) -> list[str]:
@@ -902,10 +942,22 @@ def _compare(manifest: dict, proof: dict, header: list[str], rows: list[list[str
     # values are new, so it counts as added - otherwise invented values would pass unnoticed
     # under the name of a column that was removed.
     certified = {entry["name"] for entry in proof_columns if not entry.get("removed")}
+    # The cells the research team corrected that are in this file, by its own rows from 1.
+    corrected_list = _corrected_of(manifest, manifest.get("corrected"))
+    if corrected_list is None:
+        return unverifiable(_UNREADABLE_CORRECTIONS)
+    corrected_cells = []
+    for item in corrected_list:
+        if item["row"] >= n or item["column"] not in columns:
+            return unverifiable(_UNREADABLE_CORRECTIONS)
+        if item["row"] in file_row_of and item["column"] in certified:
+            corrected_cells.append({"row": file_row_of[item["row"]] + 1, "column": item["column"]})
+    corrected_cells.sort(key=lambda cell: (cell["row"], cell["column"]))
     details = {
         "removed_columns": removed_columns,
         "removed_rows": n - len(file_row_of),
         "added_columns": [name for name in header if name not in certified],
+        "corrected_cells": corrected_cells,
     }
     if not bad_columns and not bad_rows:
         return _result("valid", manifest, **details)

@@ -49,7 +49,10 @@ FIXTURES = HERE / "fixtures" / "certificates"
 PLATFORM_FIXTURES = (HERE.parents[3] / "tests" / "fixtures" / "certificates") if len(HERE.parents) > 3 else None
 FIXTURE_FILES = ["dataset.csv", "dataset.certificate.json", "redacted.csv", "redacted.certificate.json",
                  "tampered.csv", "file.certificate.json", "derived.csv", "derived.certificate.json",
-                 "too_long.csv", "csv-cases.json", "keys.json", "expected.json"]
+                 "too_long.csv", "csv-cases.json", "keys.json", "expected.json",
+                 "corrected.csv", "corrected.certificate.json", "corrected_redacted.csv",
+                 "corrected_redacted.certificate.json", "corrected_file.certificate.json",
+                 "corrected_cut.csv", "corrected_cut.certificate.json"]
 
 KEYS = FIXTURES / "keys.json"
 ISSUER = "https://certificates.example"
@@ -66,7 +69,7 @@ def certificate(name: str = "dataset") -> dict:
 def check(data, cert="dataset", **kwargs) -> Verification:
     kwargs.setdefault("trust", TRUST)
     kwargs.setdefault("keys", KEYS)
-    if cert in ("dataset", "redacted", "file", "derived"):
+    if cert in ("dataset", "redacted", "file", "derived", "corrected", "corrected_redacted", "corrected_file", "corrected_cut"):
         cert = FIXTURES / f"{cert}.certificate.json"
     return verify(data, cert, **kwargs)
 
@@ -234,8 +237,15 @@ class WhatTheCheckCatches(WorkDir):
         self.assertEqual(check(FIXTURES / "dataset.csv", not_json).status, "malformed")
 
         cert = certificate()
+        cert["version"] = 3
+        self.assertEqual(check(FIXTURES / "dataset.csv", cert).problems, ["This is not a certificate of a supported version."])
+        # Version 2 around a manifest of version 1, and the other way round: refused, never read as the other.
+        cert = certificate()
         cert["version"] = 2
-        self.assertEqual(check(FIXTURES / "dataset.csv", cert).status, "malformed")
+        self.assertEqual(check(FIXTURES / "dataset.csv", cert).problems, ["The certificate does not contain a readable manifest."])
+        cert = certificate("corrected")
+        cert["version"] = 1
+        self.assertEqual(check(FIXTURES / "corrected.csv", cert).status, "malformed")
         cert = certificate()
         cert["manifest"] = "{not json"
         result = check(FIXTURES / "dataset.csv", cert)
@@ -559,7 +569,7 @@ class WhatTheSummaryNames(WorkDir):
                          "a computed column is not certified, so it is among the added ones")
         self.assertEqual(result.column_groups()["computed"], ["quality"])
         lines = str(result).splitlines()
-        for line in (f"  {'Certified:':<22}8 columns x 4 rows, every value as participants entered it",
+        for line in (f"  {'Certified:':<22}8 columns x 4 rows, every value as the platform stored it",
                      f"  {'Not certified:':<22}2 - {self.COMPUTED}: quality; added after the certificate was issued: "
                      f"my_note",
                      f"  {'Missing from file:':<22}1 - left out when the certificate was issued: ip_address",
@@ -626,6 +636,46 @@ class WhatTheSummaryNames(WorkDir):
                      f"  {'Read as:':<22}CSV, values separated by commas, UTF-8",
                      f"  {'Rows matched:':<22}by response ID"):
             self.assertIn(line, lines)
+
+
+class CorrectedCells(unittest.TestCase):
+    """Format version 2: the cells the research team corrected after the response was sent."""
+
+    def test_the_corrected_cells_are_named_by_the_rows_of_the_file(self):
+        for name, data, cert in (("corrected", "corrected.csv", "corrected"),
+                                 ("corrected_redacted", "corrected_redacted.csv", "corrected_redacted"),
+                                 ("corrected_file", "corrected.csv", "corrected_file"),
+                                 # a column left out afterwards: its corrected cell is named no more (coverage check 07.12.2026)
+                                 ("corrected_cut", "corrected_cut.csv", "corrected_cut")):
+            result = check(FIXTURES / data, cert)
+            for key, value in EXPECTED[name].items():
+                self.assertEqual(getattr(result, key), value, f"{name}: {key}")
+        self.assertNotIn("ip_address", [c["column"] for c in check(FIXTURES / "corrected.csv", "corrected").corrected_cells],
+                         "a cell in a column left out is named nowhere")
+
+    def test_printed_after_the_rest(self):
+        text = str(check(FIXTURES / "corrected.csv", "corrected"))
+        self.assertIn("\nCorrected by the research team after the response was sent (2 cells; stored, but not "
+                      "what the participant entered):\n  row 2, column q_text\n  row 4, column q_num", text)
+        self.assertNotIn("Corrected", str(check(FIXTURES / "dataset.csv")))
+
+    def test_version_1_names_none(self):
+        self.assertEqual(check(FIXTURES / "dataset.csv").corrected_cells, [])
+        self.assertEqual(check(FIXTURES / "dataset.csv", "file").corrected_cells, [])
+
+    def test_an_unreadable_list_of_corrections(self):
+        for bad in ([{"row": -1, "column": "q_text"}], [{"row": 1.0, "column": "q_text"}], [{"row": True, "column": "q_text"}],
+                    [{"row": 1}], [{"row": 99, "column": "q_text"}], [{"row": 1, "column": "no_such_column"}], [], "q_text"):
+            def change(manifest, bad=bad):
+                manifest["corrected"] = bad
+            result = check(FIXTURES / "corrected.csv", resigned(change, "corrected"))
+            self.assertEqual((result.status, result.problems),
+                             ("unverifiable", ["The certificate's list of corrected cells cannot be read."]), repr(bad))
+        for bad in ([{"row": -1, "column": "q_text"}], [], None):
+            def change_file(manifest, bad=bad):
+                manifest["basis"]["corrected"] = bad
+            result = check(FIXTURES / "corrected.csv", resigned(change_file, "corrected_file"))
+            self.assertEqual(result.status, "unverifiable", repr(bad))
 
 
 class CertifiedFile(WorkDir):

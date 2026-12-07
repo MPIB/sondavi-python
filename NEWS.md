@@ -1,3 +1,38 @@
+# sondavi 0.12.2
+
+* `verify()` reads certificates of format version 2: a research team may correct an answer after the participant sent
+  the response, and a certificate of a file holding such a value names the cell (`.corrected_cells`, printed after the
+  rest: stored, but not what the participant entered). Before, such a certificate was "not a certificate of a supported
+  version". Every other certificate stays version 1.
+* `unnest()` keeps `corrected_answers` as one value, "birth_year; age", as the platform's export file: a row the research
+  team corrected after it was sent names the corrected answers there (December 2026). Spread as options it made a field
+  for every answer name.
+* `snapshot()` warns how many unfinished responses the platform left out (`Snapshot.unfinished_left_out`): since December
+  2026 a snapshot holds complete and screened-out responses only — an unfinished one in it changed after it was recorded.
+  `snapshot_responses()` warns that the answers changed when every response is still there but the snapshot is no longer
+  complete, instead of "0 of N responses have been deleted".
+* An option added to a running survey (or taken out) is None, not 0, for a person it was not offered to also without
+  a codebook: the rows of `responses()` keep when each option was offered (`rows.offered`), and `waves()` keeps it per
+  wave, read against that wave's own start. `unnest()` of such rows wrote 0 ("not chosen") for people the option was
+  never offered to; the platform's export leaves it empty.
+* `verify()` says that every certified value is what the platform stored, no longer "as participants entered it": a
+  platform stores also what the research team entered for a person, the values the questionnaire worked out and a
+  panel's columns as the team entered them.
+* `waves()` keeps one response per person and wave: the most finished, of equals the latest, as the platform's export of
+  the study series does, and warns how many people answered a wave more than once. A link opened in a second browser
+  after completing a wave left an unfinished response there, and `waves()` took it instead of the completed one.
+* `waves()` takes the panel columns (`panel`, `panel_<column>`) from the last wave that has them, no longer from the
+  first. A response sent since the platform keeps panel values with each response (December 2026) keeps the panel as it
+  was then; a group or class corrected in the panel between two waves now shows its newer value.
+* A question nobody answered has its key in every row, empty, as the platform's files have its column. It had none:
+  `row["q"]` was a KeyError, and `waves()` had no `q_wave9`, so a script ran differently once somebody answered.
+* `scale(rows, ["pss"])` with a matrix named as the item came out empty for everyone; it now says to name the matrix's
+  rows (after `unnest()`), or the questionnaire's scale score with `score=`.
+* `scale()` and `items()` take one name as text, as the R package does: `scale(d, "pss")` read the name letter by
+  letter. Without a codebook their message names `con.codebook(<survey id>)` instead of an example number.
+* "Not found (404)" also names the case of a project where you see the results only as a summary: a token reads
+  nothing there.
+
 # sondavi 0.12.1
 
 * The package's own tests pass on Windows again. One of them named the time zone "Europe/Berlin", which Windows

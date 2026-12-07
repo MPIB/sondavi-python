@@ -307,6 +307,11 @@ ok("with the export's values, row by row (several files joined, the sizes added)
 meta = unnest([{"meta_url_params_from_default": ["welle", "gruppe"], "q": {"a": 1}}])[0]
 ok("a list in a meta_ field stays one value, written as the export writes it",
    meta.get("meta_url_params_from_default") == "welle; gruppe" and not any(k.startswith("meta_url_params_from_default.") for k in meta))
+# The answers the research team corrected (SPECS §105.6): one value, as in the export file.
+corrected = unnest([{"response_id": 1, "corrected_answers": ["birth_year", "age"]}, {"response_id": 2}])
+ok("corrected_answers stays one value, written as the export writes it",
+   corrected[0].get("corrected_answers") == "birth_year; age" and "corrected_answers" not in corrected[1]
+   and not any(k.startswith("corrected_answers.") for r in corrected for k in r))
 
 print("\nThe columns the codebook names, answered or not")
 # pakete-2811-29: the export has every column the codebook names (ratings.clarity.note, empty while nobody wrote
@@ -328,6 +333,12 @@ try:
 except ImportError:
     print("  (frame skipped: no pandas)")
 
+print("\nA question nobody answered (gesamt5-0412-14)")
+from sondavi.client import _own_questions
+ok("its key is there, empty; a matrix row and an interview's figures are left to unnest()",
+   _own_questions([{"name": "q1"}, {"name": "q2"}, {"name": "m.r1", "parent": "m"}, {"name": "talk"}, {"name": "talk.status"}]) == ["q1", "q2", "talk"])
+ok("every question of its own is a key of the rows", all(name in rows[0] for name in _own_questions(cb)))
+
 print("\nScale scores")
 scale_items = ["b5.calm", "b5.worry"]
 table = items(flat_r, scale_items, codebook=cb)
@@ -342,6 +353,13 @@ ok("by default every item has to be answered", scale(flat_r, scale_items, codebo
 ok("min_items allows gaps on purpose", scale(flat_r, scale_items, codebook=cb, min_items=1)[1] == 6)
 fails_with("rows need the codebook passed", "codebook=con.codebook", lambda: items(flat_r, scale_items))
 fails_with("an unknown field is named", "b5.nope", lambda: items(flat_r, ["b5.nope"], codebook=cb))
+# gesamt5-0412-22: a matrix named as an item came out empty for everyone without a word.
+fails_with("a matrix named as an item says to name its rows", "several rows", lambda: scale(flat_r, ["b5"], codebook=cb))
+fails_with("before unnest() too", "after unnest(data)", lambda: scale(rows, ["b5"], codebook=cb))
+# gesamt5-0412-25: one name as text, as R takes it — "b5" was read letter by letter (KeyError 'b').
+fails_with("one name as text says the same as a list", "several rows", lambda: scale(flat_r, "b5", codebook=cb))
+ok("one item name as text is taken as a list of one", scale(flat_r, scale_items[0], codebook=cb) == scale(flat_r, [scale_items[0]], codebook=cb))
+fails_with("without a codebook the message names no example survey", "<survey id>", lambda: items(flat_r, scale_items))
 
 print("\nScale scores: the platform's rule, case by case")
 # The cases of the platform's own scale score (its SPECS §75.6), made there into
@@ -574,6 +592,27 @@ finally:
 ok("a wave without responses yet keeps everyone of the others, its columns there and empty",
    started == [{"respondent_id": "PNL-1", "mood_wave1": "1", "response_id_wave2": None, "response_status_wave2": None,
                 "completed_at_wave2": None, "started_at_wave2": None, "mood_wave2": None}])
+# gesamt9-0512-28: the link opened in a second browser after completing wave 2 left an unfinished response there; waves()
+# took it silently (mood 5 instead of 1). The most finished counts, of equals the latest, with a warning.
+import warnings as _warnings  # noqa: E402
+_rows = {1: ([{"respondent_id": "PNL-1", "response_id": 1, "response_status": "complete", "mood": "1"},
+              {"respondent_id": "PNL-2", "response_id": 2, "response_status": "complete", "mood": "2"}], []),
+         2: ([{"respondent_id": "PNL-1", "response_id": 10, "response_status": "complete", "mood": "1"},
+              {"respondent_id": "PNL-1", "response_id": 11, "response_status": "partial", "mood": "5"},
+              {"respondent_id": "PNL-2", "response_id": 12, "response_status": "partial", "mood": "3"},
+              {"respondent_id": "PNL-2", "response_id": 13, "response_status": "partial", "mood": "4"}], [])}
+con.responses = _fake
+try:
+    with _warnings.catch_warnings(record=True) as _said:
+        _warnings.simplefilter("always")
+        twice = con.waves([1, 2], names=["W1", "W2"])
+finally:
+    con.responses = _real
+_by = {w["respondent_id"]: w for w in twice}
+ok("one row per person when a wave was answered twice", len(twice) == 2)
+ok("the completed response counts, not the unfinished one after it", _by["PNL-1"]["mood_W2"] == "1" and _by["PNL-1"]["response_id_W2"] == 10)
+ok("of two unfinished, the latest", _by["PNL-2"]["mood_W2"] == "4")
+ok("and it says so", any("2 people answered W2 more than once" in str(w.message) for w in _said))
 fails_with("one study is not a series", "at least two",
            lambda: con.waves([surveys[0]["id"]]))
 
@@ -971,6 +1010,29 @@ ok("an option added after a response began is None for it, not 0", [r["sprachen.
 ok("an option taken out is None for a response begun after", [r["sprachen.en"] for r in _off][:3] == [1, 0, None])
 ok("without a start time the old rule (0)", _off[3]["sprachen.ku"] == 0)
 ok("an option offered throughout is as before", [r["sprachen.de"] for r in _off] == [1, 0, 1, 1])
+
+# gesamt9-0512-29: without a codebook passed, unnest() of what responses() or waves() returned wrote 0 ("not chosen") for
+# people the option was never offered to — the export leaves it empty. responses() fetches the codebook anyway: the rows
+# keep when each option was there to choose, as they keep the question types.
+_off_con = connect(BASE, TOKEN)
+_off_con._iter_responses = lambda survey_id, *a, **k: iter([
+    {"response_id": 1, "respondent_id": "P1", "started_at": "2026-12-01T22:48:01Z", "sprachen": ["de"]},
+    {"response_id": 2, "respondent_id": "P2", "started_at": "2026-12-02T00:10:00Z", "sprachen": ["ku"]}] if survey_id == 1 else [
+    {"response_id": 3, "respondent_id": "P1", "started_at": "2026-12-02T01:00:00Z", "sprachen": ["de"]},
+    {"response_id": 4, "respondent_id": "P2", "started_at": "2026-12-02T01:10:00Z", "sprachen": ["ku"]}])
+_off_con._codebook_or_none = lambda survey_id: _off_cb
+_off_con.codebook = lambda survey_id: _off_cb
+_raw = unnest(_off_con.responses(1, parse_dates=False))
+ok("responses() + unnest() without a codebook: an option not yet offered is None, as in the export",
+   [r["sprachen.ku"] for r in _raw] == [None, 1])
+ok("… and options() on the rows alike", [r["sprachen.ku"] for r in options(_off_con.responses(1, parse_dates=False))] == [None, 1])
+ok("… also on a list filtered by hand", [r["sprachen.ku"] for r in unnest([r for r in _off_con.responses(1, parse_dates=False)])] == [None, 1])
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")
+    _w = unnest(_off_con.waves([1, 2], parse_dates=False))
+_p1 = next(r for r in _w if r["respondent_id"] == "P1")
+ok("waves() + unnest(): each wave's option by that wave's start", _p1["sprachen_wave1.ku"] is None and _p1["sprachen_wave2.ku"] == 0
+   and next(r for r in _w if r["respondent_id"] == "P2")["sprachen_wave1.ku"] == 1)
 
 # pakete-2811-59 (round 9): the help of fingerprint() ended with an ID of our own test rounds. What a researcher reads with
 # help() names no such ID: the docstrings of every public name of the package, and of the client's public methods.

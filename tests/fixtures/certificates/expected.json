@@ -63,5 +63,63 @@
         "certificate": "00000000-0000-4000-8000-000000000086",
         "file": "dataset.csv",
         "kind": "cells"
+    },
+    "corrected": {
+        "status": "valid",
+        "removed_columns": [
+            "ip_address"
+        ],
+        "removed_rows": 0,
+        "corrected_cells": [
+            {
+                "row": 2,
+                "column": "q_text"
+            },
+            {
+                "row": 4,
+                "column": "q_num"
+            }
+        ]
+    },
+    "corrected_redacted": {
+        "status": "valid",
+        "removed_rows": 1,
+        "corrected_cells": [
+            {
+                "row": 1,
+                "column": "q_text"
+            },
+            {
+                "row": 3,
+                "column": "q_num"
+            }
+        ]
+    },
+    "corrected_cut": {
+        "status": "valid",
+        "removed_columns": [
+            "q_text",
+            "ip_address"
+        ],
+        "removed_rows": 0,
+        "corrected_cells": [
+            {
+                "row": 4,
+                "column": "q_num"
+            }
+        ]
+    },
+    "corrected_file": {
+        "status": "valid",
+        "corrected_cells": [
+            {
+                "row": 2,
+                "column": "q_text"
+            },
+            {
+                "row": 4,
+                "column": "q_num"
+            }
+        ]
     }
 }

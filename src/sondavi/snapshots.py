@@ -29,6 +29,9 @@ class Snapshot:
     missing_rows: int
     complete: bool
     raw: dict[str, Any]
+    # Unfinished responses the platform left out when recording (0 for a snapshot read back later): a snapshot holds
+    # complete and screened-out responses only, because an unfinished one goes on changing.
+    unfinished_left_out: int = 0
 
     @classmethod
     def _from(cls, body: dict) -> "Snapshot":
@@ -56,7 +59,17 @@ def _snapshot(self: Connection, survey_id: int, label: str | None = None,
     body = self._request("POST", f"surveys/{survey_id}/snapshots",
                          body={**{k: v for k, v in fields.items() if v is not None},
                                "include_test": bool(include_test)})
-    return Snapshot._from(body["data"])
+    snapshot = Snapshot._from(body["data"])
+    # Since December 2026 the platform takes finished responses only (complete or screened out) and says how many
+    # unfinished ones it left out: an unfinished response in a snapshot changed after it was recorded.
+    snapshot.unfinished_left_out = int((body.get("meta") or {}).get("unfinished_left_out") or 0)
+    if snapshot.unfinished_left_out:
+        warnings.warn(
+            f"{snapshot.unfinished_left_out} unfinished response(s) were left out: a snapshot holds complete and "
+            f"screened-out responses only.",
+            stacklevel=2,
+        )
+    return snapshot
 
 
 def _snapshots(self: Connection) -> list[Snapshot]:
@@ -65,11 +78,12 @@ def _snapshots(self: Connection) -> list[Snapshot]:
 
 def _snapshot_responses(self: Connection, snapshot_id: str,
                         parse_dates: bool = True) -> tuple[list[dict], bool]:
-    """The rows of a recorded set, and whether every recorded response is still there.
+    """The rows of a recorded set, and whether it is still complete.
 
-    `False` means the dataset behind a published result has changed — through
-    retention or an erasure request. That is information, not an error, and it comes
-    with a warning naming how many are missing.
+    `False` means the dataset behind a published result has changed — responses deleted
+    through retention or an erasure request, or (since December 2026 the platform says it
+    here too) an answer changed. That is information, not an error, and it comes with a
+    warning naming which.
 
     Deliberately NOT `meta["matches_recorded"]`: the digest covers the RENDERED
     rows, so a token that reads fewer columns than the snapshot was recorded with
@@ -94,14 +108,16 @@ def _snapshot_responses(self: Connection, snapshot_id: str,
     # the answers themselves can have changed; or this token simply reads fewer columns
     # than the snapshot was recorded with, in which case the digests cannot be compared
     # at all and nothing is wrong.
-    if not complete:
+    if not complete and int(snapshot.get("missing_rows") or 0) > 0:
         warnings.warn(
             f"This snapshot is no longer complete: {snapshot['missing_rows']} of "
             f"{snapshot['recorded_rows']} responses have been deleted since it was "
             f"recorded. The dataset behind a result computed from it has changed.",
             stacklevel=2,
         )
-    elif meta.get("read_as_recorded") and not meta.get("matches_recorded"):
+    elif not complete or (meta.get("read_as_recorded") and meta.get("matches_recorded") is False):
+        # every response is there, but the platform reads them differently from when they were recorded (a narrower
+        # token learns it from `complete`, which the platform works out with the recorded columns)
         warnings.warn(
             "Every recorded response is still there, but their contents no longer match "
             "what was recorded. A result computed from this snapshot may no longer "

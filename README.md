@@ -334,7 +334,7 @@ rather than handed a smaller set as if nothing had happened.
 
 A certified dataset is a CSV file the platform issued together with a `.certificate.json`.
 The certificate is signed by the platform, not by whoever shares the file, so a reviewer, a
-journal or a co-author can check that every certified cell is what participants entered —
+journal or a co-author can check that every certified cell is what the platform stored —
 without an account or a token:
 
 ```python

@@ -196,8 +196,25 @@ class Connection:
         # every place 1. The answers stay as stored; only options() and unnest() look at it.
         # Also when nothing came (pakete-2811-53): the daily run that finds nothing new is the most common one, and
         # `kept + fresh` lost the types — every place of a ranking 1 again.
-        rows.types = self._types(survey_id)
+        codebook = self._codebook_or_none(survey_id)
+        rows.types = {v.get("name"): v.get("surveyjs_type") for v in codebook}
+        # When each option was there to choose (gesamt9-0512-29): options() and unnest() of these rows write None, not 0
+        # ("not chosen"), for a response begun when an option was not offered — as the export does — without a codebook.
+        rows.offered = _offered_windows(codebook)
+        # A question nobody answered has no key in any row (gesamt5-0412-14): row["q"] was a KeyError and waves() had no
+        # q_wave9, while the CSV had the column. Its key, empty, as in the files.
+        if rows:
+            absent = [n for n in _own_questions(codebook) if not any(n in row for row in rows)]
+            for row in rows:
+                for name in absent:
+                    row.setdefault(name, None)
         return _with_types(rows)
+
+    def _codebook_or_none(self, survey_id: int) -> list[dict]:
+        try:
+            return self.codebook(survey_id)
+        except ApiError:
+            return []
 
     def _types(self, survey_id: int) -> dict:
         try:
@@ -395,7 +412,8 @@ class Connection:
         Each wave's fields are suffixed with its name, so `mood` becomes `mood_wave1`
         and `mood_wave2` instead of colliding. The columns of the person's panel — `panel`
         (its name, with a panel per cohort the cohort) and your own, such as `panel_patient_code` —
-        describe the person, not a wave: they appear once, unsuffixed, from the first wave that has them.
+        describe the person, not a wave: they appear once, unsuffixed, from the last wave that has them —
+        each response keeps the panel as it was when it was sent, so a class corrected in between shows its newer value.
 
         **Everyone is kept, including those who did not take part in every wave** —
         their later fields are simply absent. That is a full outer join rather than an
@@ -411,6 +429,9 @@ class Connection:
         platform's export of the study series leaves such responses out and says how many,
         so this list can have more rows than that file. Partial and screened-out responses
         are rows too, as in `responses()`; filter on `response_status_<wave>` for complete ones.
+
+        A person with more than one response in a wave (a second browser after completing it) counts with the most
+        finished, of equals the latest — as the platform's export of the series does —, with a warning.
         """
         if len(survey_ids) < 2:
             raise ValueError("Give at least two studies to join.")
@@ -422,10 +443,22 @@ class Connection:
         joined: dict[Any, dict] = {}
         parts = []
         empty_columns: list[str] = []
+        # What each wave's rows know, under the joined names (gesamt9-0512-29): a ranking's order and when each option
+        # was there to choose, read against that wave's own start.
+        types: dict = {}
+        offered: dict = {}
+        began: dict = {}
         for survey_id, label in zip(survey_ids, labels):
             rows = self.responses(survey_id, **kwargs)
             parts.append(dict(getattr(self, "last_fingerprint", None) or {}))
             person = set(getattr(self, "last_panel_columns", []) or [])
+            for name, kind in _types_of(rows).items():
+                if name and name != by and name not in person:
+                    types[f"{name}_{label}"] = kind
+            for name, windows in _offered_of(rows)[0].items():
+                if name != by and name not in person:
+                    offered[f"{name}_{label}"] = windows
+                    began[f"{name}_{label}"] = f"started_at_{label}"
             if not rows:
                 # A wave without responses yet brings its columns, empty, as R does and frame() of such a study
                 # (pakete-2811-47): a script written for the wave runs before it starts.
@@ -440,6 +473,7 @@ class Connection:
                     f"answers are not linkable by design."
                 ))
 
+            rows = _one_per_person(rows, by, label)
             for row in rows:
                 # A response without a key (collected while the study was anonymous) is a row of its own
                 # (pakete-2811-43): under the key None every such response became one person.
@@ -449,7 +483,7 @@ class Connection:
                     if key == by:
                         continue
                     if key in person:
-                        if target.get(key) is None:
+                        if value is not None or key not in target:
                             target[key] = value
                         continue
                     target[f"{key}_{label}"] = value
@@ -460,7 +494,9 @@ class Connection:
 
         # The joined data come from every wave: fingerprint() names each, not the last one fetched.
         self.last_fingerprint = {"waves": parts}
-        return list(joined.values())
+        out = Rows(joined.values())
+        out.types, out.offered, out.began = types, offered, began
+        return _with_types(out)
 
     def frame(self, survey_id: int, **kwargs):
         """The responses as a pandas DataFrame, with the codebook applied.
@@ -510,6 +546,56 @@ class Connection:
         return unnest(df) if spread else df
 
 
+def _own_questions(codebook: list[dict]) -> list[str]:
+    """The variables that are a key of a row of their own: not a matrix row or a field of a loop (`parent`), not the
+    figures of an interview (`talk.status`) — `unnest()` makes those from their question."""
+    names = [v.get("name") for v in codebook or [] if v.get("name")]
+    known = set(names)
+    return [v["name"] for v in codebook or [] if v.get("name") and not v.get("parent")
+            and not ("." in v["name"] and v["name"].split(".", 1)[0] in known)]
+
+
+# How far a response got, for choosing one per person and wave (as the platform's export of a study series).
+_STATUS_RANK = {"partial": 0, "screened_out": 1, "complete": 2}
+
+
+def _one_per_person(rows: list[dict], by: str, label: str) -> list[dict]:
+    """One response per person in a wave: the most finished, of equals the latest (gesamt9-0512-28).
+
+    A person who opened their link in a second browser after completing the wave left an unfinished response there;
+    joined by the key, it replaced the completed one without a word. The platform's export of the study series keeps
+    the most finished; so does this, and it says how many people had more than one.
+    """
+    def rank(row: dict) -> tuple:
+        try:
+            number = float(row.get("response_id"))
+        except (TypeError, ValueError):
+            number = -1.0
+        return (_STATUS_RANK.get(row.get("response_status"), -1), number)
+
+    best: dict = {}
+    twice: set = set()
+    for index, row in enumerate(rows):
+        key = row.get(by)
+        if key in (None, ""):
+            continue
+        if key in best:
+            twice.add(key)
+            if rank(row) < rank(rows[best[key]]):
+                continue
+        best[key] = index
+    if not twice:
+        return rows
+    import warnings
+    warnings.warn(
+        f"{len(twice)} {'person' if len(twice) == 1 else 'people'} answered {label} more than once; the most finished "
+        "response of each is kept, as the platform's export of the study series does.",
+        stacklevel=3,
+    )
+    keep = set(best.values())
+    return [row for index, row in enumerate(rows) if row.get(by) in (None, "") or index in keep]
+
+
 # What every row of the API holds (resources/api/openapi-v1.json, ResponseRow, required): the first columns of a frame without rows.
 ROW_COLUMNS = ["response_id", "response_status", "completed_at", "started_at"]
 
@@ -520,7 +606,8 @@ def _explain(status: int, message: str) -> str:
                 "the answer is deliberately the same for all three. Check your account page.")
     if status == 404:
         return ("Not found (404). Either it does not exist, or this token was not given access "
-                "to it — the platform does not distinguish the two on purpose.")
+                "to it — the platform does not distinguish the two on purpose. A token also reads "
+                "nothing of a project where you see the results only as a summary.")
     if status == 403:
         return f"Refused (403): {message}"
     return f"The platform answered {status}. {message}".strip()
@@ -585,6 +672,9 @@ class Row(dict):
     its `Rows`. A list of rows filtered or sliced by hand (`[r for r in rows if …]`, the README's first recipe) is a plain
     list; its rows still know their types, so `unnest()` and `options()` tell a ranking's order from ticked options."""
     types: dict = {}
+    # When each option was there to choose, and which field holds the start a question is read against (see Rows).
+    offered: dict = {}
+    began: dict = {}
 
 
 def _types_of(data) -> dict:
@@ -599,6 +689,29 @@ def _types_of(data) -> dict:
     return {}
 
 
+def _offered_of(data) -> tuple[dict, dict]:
+    """When each option was there to choose, and the field of each question's start: of the `Rows`, else of its rows."""
+    offered = getattr(data, "offered", None)
+    if offered:
+        return dict(offered), dict(getattr(data, "began", None) or {})
+    if isinstance(data, list):
+        for row in data:
+            if isinstance(row, Row) and row.offered:
+                return dict(row.offered), dict(row.began or {})
+    return {}, {}
+
+
+def _offered_windows(codebook: list[dict]) -> dict:
+    """The codebook's `offered` by question and option value (only the options that came or went)."""
+    out: dict = {}
+    for variable in codebook or []:
+        windows = {_value_key(label.get("value")): label["offered"]
+                   for label in variable.get("value_labels") or [] if label.get("offered")}
+        if windows and variable.get("name"):
+            out[variable["name"]] = windows
+    return out
+
+
 def _with_types(rows: "Rows") -> "Rows":
     """Every row of `rows` as a `Row` that knows the types of the whole."""
     for i, row in enumerate(rows):
@@ -606,6 +719,8 @@ def _with_types(rows: "Rows") -> "Rows":
             row = Row(row)
             rows[i] = row
         row.types = rows.types
+        row.offered = rows.offered
+        row.began = rows.began
     return rows
 
 
@@ -623,8 +738,12 @@ def _outside_stacklevel() -> int:
 class Rows(list):
     """What `responses()` returns: the rows, and in `types` what kind of question each answer
     belongs to (from the codebook), so that `options()` and `unnest()` tell a ranking's order
-    from ticked options. The answers themselves are as stored."""
+    from ticked options. The answers themselves are as stored. `offered` keeps when each option of a question was there
+    to choose (the codebook's `offered`, gesamt9-0512-29), `began` which field holds the start a question's answer is
+    read against when it is not `started_at` (the joined waves: `started_at_wave1`)."""
     types: dict = {}
+    offered: dict = {}
+    began: dict = {}
     # A snapshot's replay: how many of its recorded responses are gone since (see `snapshot_responses()`).
     missing_rows: int = 0
 
@@ -641,6 +760,8 @@ class Rows(list):
     def _joined(rows, first, second):
         out = Rows(rows)
         out.types = {**_types_of(first), **_types_of(second)}
+        (o1, b1), (o2, b2) = _offered_of(first), _offered_of(second)
+        out.offered, out.began = {**o1, **o2}, {**b1, **b2}
         # A copy brought up to date with `changed_since` (the README's recipe) is no set the platform returned: its
         # fingerprint is not the one of the last fetch (pakete-2811-55).
         out.updated = True
@@ -662,6 +783,9 @@ def _moment(value):
 
 # What a person was shown, the platform's record of the visit: unnest() keeps it as one value.
 SHOWN = "__shown"
+# The names of the answers the research team corrected after the response was sent (since December 2026): one value, as in
+# the export file.
+CORRECTED = "corrected_answers"
 
 
 def unnest(rows, columns: list[str] | None = None, codebook: list[dict] | None = None, options: bool = True):
@@ -707,6 +831,7 @@ def unnest(rows, columns: list[str] | None = None, codebook: list[dict] | None =
     leaves = _codebook_leaves(codebook or [])
     out = Rows()
     out.types = _types_of(rows)
+    out.offered, out.began = _offered_of(rows)
     lists: dict[str, None] = {}
 
     for row in rows:
@@ -728,7 +853,8 @@ def unnest(rows, columns: list[str] | None = None, codebook: list[dict] | None =
                 continue
             # What the platform keeps about the link (meta_url_params_from_default) is one value, as in the export
             # file (pakete-2811-21) — not an option field each.
-            if key.startswith("meta_") and isinstance(value, list):
+            # So are the names of the answers the research team corrected (`corrected_answers`, since December 2026).
+            if (key.startswith("meta_") or key == CORRECTED) and isinstance(value, list):
                 flat[key] = _joined(value)
                 continue
             pieces = _flatten_answer(value, key)
@@ -753,7 +879,7 @@ def _unnest_frame(df, columns: list[str] | None, codebook: list[dict] | None, op
 
     codebook = df.attrs.get("sondavi_codebook") if codebook is None else codebook
     df = df.copy()
-    for column in [c for c in df.columns if str(c).startswith("meta_") and df[c].dtype == object]:
+    for column in [c for c in df.columns if (str(c).startswith("meta_") or c == CORRECTED) and df[c].dtype == object]:
         df[column] = df[column].map(lambda v: _joined(v) if isinstance(v, list) else v)
     nested = [c for c in df.columns
               if df[c].dtype == object and df[c].map(lambda v: isinstance(v, (dict, list))).any()
@@ -970,6 +1096,7 @@ def options(data, names: list[str] | None = None, codebook: list[dict] | None = 
     variables = {v.get("name"): v for v in (codebook or [])}
     # Without a codebook the rows of responses() still say which answer is a ranking (pakete-2811-01).
     types = _types_of(data) or dict((data.attrs.get("sondavi_types") if frame else None) or {})
+    offered_by_rows, began_by_rows = ({}, {}) if frame else _offered_of(data)
     if frame:
         fields = list(data.columns)
         cells = {f: list(data[f]) for f in fields}
@@ -1005,7 +1132,10 @@ def options(data, names: list[str] | None = None, codebook: list[dict] | None = 
         # when it was not there to choose.
         windows = {_value_key(label.get("value")): label["offered"]
                    for label in variable.get("value_labels") or [] if label.get("offered")}
-        began = cells.get("started_at") or [None] * len(cells[name])
+        # Without a codebook, the rows of responses() and waves() still know it (gesamt9-0512-29).
+        if not variables:
+            windows = offered_by_rows.get(name, {})
+        began = cells.get(began_by_rows.get(name, "started_at")) or [None] * len(cells[name])
         columns: dict[str, list] = {}
         for choice in choices:
             column = []
@@ -1035,6 +1165,7 @@ def options(data, names: list[str] | None = None, codebook: list[dict] | None = 
 
     out = Rows()
     out.types = types
+    out.offered, out.began = offered_by_rows, began_by_rows
     for i, row in enumerate(data):
         new_row: dict = {}
         for key, value in row.items():
@@ -1258,12 +1389,15 @@ def items(data, names: list[str], codebook: list[dict] | None = None, reverse: b
     DataFrame, which carries its codebook. Returns the same kind: rows of numbers, or a
     DataFrame of floats.
     """
+    # One name as text, as R takes it (gesamt5-0412-25): "pss" was read letter by letter, KeyError 'p'.
+    if isinstance(names, str):
+        names = [names]
     pd = sys.modules.get("pandas")
     frame = pd is not None and isinstance(data, pd.DataFrame)
     if codebook is None and frame:
         codebook = data.attrs.get("sondavi_codebook")
     if codebook is None:
-        raise ValueError("items() reads the numbers from the codebook: pass codebook=con.codebook(42).")
+        raise ValueError("items() reads the numbers from the codebook: pass codebook=con.codebook(<survey id>).")
 
     variables = {v.get("name"): v for v in codebook}
     copies = _reversed_copies(codebook)
@@ -1275,6 +1409,17 @@ def items(data, names: list[str], codebook: list[dict] | None = None, reverse: b
     if unmirrored:
         warnings.warn("Marked reverse-scored, but the scale has no numbers to mirror against — counted as "
                       "unanswered: " + ", ".join(repr(n) for n in unmirrored) + ".", stacklevel=2)
+    # A matrix named as an item (gesamt5-0412-22): its answer is a row of numbers per response, not one number — the score
+    # came out empty for everyone without a word. Its rows are the items.
+    fields = set(data.columns) if frame else {k for row in data for k in row}
+    for name in names:
+        rows_of = [v for v in variables if v and v.startswith(f"{name}.")]
+        values = list(data[name]) if frame and name in fields else [row.get(name) for row in data] if name in fields else []
+        nested = any(isinstance(v, (dict, list)) for v in values)
+        if rows_of and (nested or name not in fields):
+            shown = ", ".join(repr(r) for r in rows_of[:3]) + (", ..." if len(rows_of) > 3 else "")
+            raise KeyError(f"{name!r} is a question with several rows, not one number per response: name its rows ({shown})"
+                           + (" after unnest(data)" if nested else "") + ", or a scale score of the questionnaire with score=.")
     columns: dict[str, list] = {}
     for name in names:
         if frame:
@@ -1338,6 +1483,8 @@ def scale(data, names: list[str] | None = None, codebook: list[dict] | None = No
                            f"use scale(unnest(data), score={score!r}).")
         if frame and absent:
             data = data.assign(**{n: [None] * len(data) for n in absent})
+    if isinstance(names, str):
+        names = [names]
     if method not in ("mean", "sum"):
         raise ValueError(f"method has to be 'mean' or 'sum', not {method!r}.")
     if names is None:
@@ -1368,7 +1515,7 @@ def scale(data, names: list[str] | None = None, codebook: list[dict] | None = No
 def _scale_rule(score: str, codebook: list[dict] | None) -> dict:
     """How a scale score of the questionnaire is worked out, from the codebook (platform SPECS §66.4)."""
     if codebook is None:
-        raise ValueError("No codebook to read the scale score from: pass codebook=con.codebook(42).")
+        raise ValueError("No codebook to read the scale score from: pass codebook=con.codebook(<survey id>).")
     variable = next((v for v in codebook if v.get("name") == score), None)
     if variable is None:
         raise KeyError(f"Not a variable of the codebook: {score!r}")
